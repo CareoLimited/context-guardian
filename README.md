@@ -5,6 +5,10 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://pypi.org/project/context-guardian-cli/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/CareoLimited/context-guardian/blob/main/LICENSE)
 
+An open-source tool from [Careo Limited](https://careolimited.com), London ·
+[Project page](https://careolimited.com/projects/context-guardian.html) ·
+PyPI: [`context-guardian-cli`](https://pypi.org/project/context-guardian-cli/)
+
 Keeps coding agents inside your application's map.
 
 <p align="center">
@@ -20,6 +24,10 @@ It works with Claude Code, Gemini CLI, Codex, Cursor, GitHub Copilot, and other 
 that read skills or `AGENTS.md`, and from a plain terminal with no agent at all. The
 engine is local, deterministic Python: no model calls, no network, no model tokens. Only
 its short reports reach the agent.
+
+Context Guardian does not manage, compress or summarise an agent's context window. It
+maps an application's features, invariants and validation commands, and checks every
+change against that map.
 
 > **Status: alpha.** Built for and used on React Native / Expo mobile applications.
 > Imports and calls are resolved for TypeScript, JavaScript, and Python; Swift, Kotlin,
@@ -155,4 +163,4 @@ uses only the Python standard library; please keep it that way.
 
 ## License
 
-[MIT](LICENSE) © 2026 Careo Limited
+[MIT](LICENSE) © 2026 [Careo Limited](https://careolimited.com)

@@ -23,7 +23,8 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/CareoLimited/context-guardian"
+Homepage = "https://careolimited.com/projects/context-guardian.html"
+Repository = "https://github.com/CareoLimited/context-guardian"
 Issues = "https://github.com/CareoLimited/context-guardian/issues"
 
 [project.scripts]
