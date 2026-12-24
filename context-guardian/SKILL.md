@@ -49,11 +49,14 @@ problems there are listed under `findings` for the user to decide on.
 
 ## 2. Every task
 
+For tasks that change application code (skip for text, comment or docs-only edits).
 With hooks installed (Claude Code, Gemini CLI) steps 1 and 4 run automatically.
+If the command is missing, tell the user and continue without it.
 
 1. `context-guardian begin --project <path>` — keep the `run_id`.
-2. Before editing: `context-guardian preflight-intent --project <path> --intent "<task>"`,
-   then read only the references and invariants it names.
+2. Before editing, read `.app-context/invariants/product.md` and the feature note that
+   covers the files you will change; `triggers` in `.app-context/profile.json` maps files
+   to notes.
 3. While editing: identify the affected feature, shared contracts, platform twins,
    and migrations. Preserve curated invariants; if the request conflicts with one,
    say so instead of weakening it. Source files and test results are ground truth;

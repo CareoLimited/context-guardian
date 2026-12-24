@@ -287,9 +287,9 @@ Do not claim that a post-tool hook is equivalent to a completion hook.
 
 The current bootstrap uses that fallback: it merges a managed Context Guardian block
 into the application's `AGENTS.md`. Codex therefore discovers the lifecycle instructions
-in each new task and runs the zero-token local `begin`, `preflight-intent`, and `finish`
-commands itself. This is instruction-enforced rather than a native completion hook and
-must continue to be described that way.
+in each new task and, when the task changes application code, runs the zero-token local
+`begin` and `finish` commands itself. This is instruction-enforced rather than a native
+completion hook and must continue to be described that way.
 
 ## Run Record Retention
 

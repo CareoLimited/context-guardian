@@ -147,3 +147,15 @@ package script's body (`npm test`) is defined by the repository; `safe` means
 - No agent-specific package in the repository: `context-guardian install` makes the skill
   available to every agent, Claude Code included, so a separate Claude Code plugin is not
   shipped. Project hooks come from `bootstrap` and are versioned with each application.
+
+### 2026-12-24 — Lighter per-task instructions
+
+- The `AGENTS.md` block and the skill no longer require `preflight-intent` before every
+  edit. Its word matching often returned nothing or unrelated features, so agents read the
+  product invariants and the feature note that covers the files they will change instead.
+  The command stays available, and start hooks still run it for projects that set
+  `hooks.preflight` in their profile.
+- `begin` and `finish` stay required for tasks that change application code; text, comment
+  and docs-only edits skip them.
+- When the command is missing, the agent tells the user and continues instead of
+  installing it.

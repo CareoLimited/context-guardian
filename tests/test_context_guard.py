@@ -1976,7 +1976,11 @@ class PortableBootstrapTests(unittest.TestCase):
                     self.assertNotIn(forbidden, text, f"{forbidden!r} in {shared}")
             agents = (project / "AGENTS.md").read_text(encoding="utf-8")
             self.assertIn("`context-guardian finish --project . --run <run_id>`", agents)
-            self.assertIn("uv tool install context-guardian-cli", agents)
+            self.assertIn("`context-guardian begin --project .`", agents)
+            self.assertIn(".app-context/invariants/product.md", agents)
+            self.assertIn("continue without it", agents)
+            for dropped in ("preflight-intent", "uv tool install"):
+                self.assertNotIn(dropped, agents)
 
             gitignore = (project / ".gitignore").read_text(encoding="utf-8")
             self.assertIn(".app-context/runs/", gitignore)

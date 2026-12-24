@@ -2705,16 +2705,15 @@ def codex_instruction_block() -> str:
     return (
         f"{AGENTS_START}\n"
         "## Context Guardian\n\n"
-        "`.app-context/profile.json` is this application's routing source. The commands below need the "
-        f"`{CLI_COMMAND}` command; if it is missing, install it with `uv tool install context-guardian-cli`.\n\n"
-        "For every implementation task, from the repository root:\n\n"
+        "For tasks that change application code (skip for text, comment or docs-only edits), "
+        "from the repository root:\n\n"
         f"1. `{engine} begin --project .` and keep the returned `run_id`.\n"
-        f"2. `{engine} preflight-intent --project . --intent \"<task summary>\"` before editing.\n"
+        "2. Before editing, read `.app-context/invariants/product.md` and the feature note that covers the files you will\n"
+        "   change; `triggers` in `.app-context/profile.json` maps files to notes.\n"
         f"3. Before the final response: `{engine} finish --project . --run <run_id>`.\n"
         "   - `retry`: an error-level issue; fix it and run `finish` again.\n"
         "   - `report` with `user_action_required`: tell the user the findings and ask before changing anything.\n\n"
-        "These commands are local and deterministic and use no model tokens. This is an instruction-level "
-        "fallback, not a native completion hook.\n"
+        "If the command is missing, tell the user and continue without it.\n"
         f"{AGENTS_END}"
     )
 
