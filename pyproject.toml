@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "context-guardian-cli"
-version = "0.1.2"
+version = "0.2.0"
 description = "Keeps coding agents inside an application's mapped features, invariants, and validation commands."
 readme = "README.md"
 license = "MIT"

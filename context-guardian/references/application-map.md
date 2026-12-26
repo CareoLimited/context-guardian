@@ -225,11 +225,19 @@ truncation flags. An unmatched seed is a coverage gap. These mechanics constrain
 explain existing graph evidence; they cannot compensate for semantic edges the
 extractors did not discover.
 
+In `impact-map` the symbols of the queried files themselves come last in the node list and
+do not count towards the 5,000-node limit, so a large file cannot hide who uses it.
+
 `inspect` integrates directly with this impact traversal. When an application map is
 present, Git-changed files automatically seed dependent impact traversal. The resulting
 compact report unifies direct trigger matches with transitive graph-impacted features,
 impacted files, impacted symbols, curated references, invariants, and validation
-commands in a single bounded payload. If the map is missing, `inspect` falls back
+commands in a single bounded payload. Features are selected from the complete traversal;
+limits apply only to the printed lists, which are ordered nearest first and carry full
+counts and truncation flags. Notes and validation are selected for the changed features and
+the three nearest others; the rest are named in `also_affected_features` (and curated
+dependencies in `also_depends_on_features`). `used_by` shows which file of an affected
+feature uses which changed file. If the map is missing, `inspect` falls back
 gracefully to trigger-only routing.
 
 ## Token and Storage Policy

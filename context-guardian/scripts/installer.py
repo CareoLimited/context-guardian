@@ -279,6 +279,8 @@ def plan_project_removal(project: Path) -> list[dict[str, Any]]:
             "removed_handlers": removed,
             "_content": new_settings,
         })
+    if (project / context_guard.WORKSPACE_RELATIVE_PATH).is_file():
+        plan.append({"target": str(context_guard.WORKSPACE_RELATIVE_PATH), "action": "delete-file"})
     for relative, start, end in (
         (Path("AGENTS.md"), context_guard.AGENTS_START, context_guard.AGENTS_END),
         (Path(".gitignore"), context_guard.GITIGNORE_START, context_guard.GITIGNORE_END),
@@ -323,6 +325,64 @@ def _find_project(start: Path) -> Path | None:
     return None
 
 
+HOOK_RUNTIMES = (
+    ("claude-code", "Claude Code hooks", ".claude/settings.json"),
+    ("gemini-cli", "Gemini CLI hooks", ".gemini/settings.json"),
+)
+
+
+def _find_workspace(start: Path) -> Path | None:
+    for directory in (start, *start.parents):
+        if context_guard.workspace_projects(directory):
+            return directory
+    return None
+
+
+def _runs_opened_by(project: Path, runtime: str) -> bool:
+    """Whether the kept run records (two weeks) include one from this runtime's hook."""
+    for path in (project / context_guard.RUNS_RELATIVE_PATH).glob("run-*.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(record, dict) and record.get("runtime") == runtime:
+            return True
+    return False
+
+
+def _installed_check(label: str, runtime: str, projects: list[Path]) -> dict[str, str]:
+    if any(_runs_opened_by(project, runtime) for project in projects):
+        return _check("ok", label, "installed and running")
+    return _check(
+        "info", label, "installed, but no task was started by this hook in the last two weeks",
+        "Start the agent in this folder: it does not read hooks of folders below the one it was started in. "
+        f"To work from a parent folder: {context_guard.CLI_COMMAND} bootstrap --workspace <parent folder>",
+    )
+
+
+def _workspace_checks(workspace: Path) -> list[dict[str, str]]:
+    projects = context_guard.workspace_projects(workspace)
+    checks = []
+    missing = [p for p in projects if not (p / context_guard.PROFILE_RELATIVE_PATH).is_file()]
+    names = ", ".join(p.relative_to(workspace.resolve()).as_posix() for p in missing or projects)
+    again = f"{context_guard.CLI_COMMAND} bootstrap --workspace {workspace}"
+    if missing:
+        checks.append(_check("warn", "Workspace", f"no application profile in {names}", again))
+    else:
+        checks.append(_check("ok", "Workspace", f"covers {names}"))
+    for runtime, label, relative in HOOK_RUNTIMES:
+        try:
+            settings = context_guard._load_settings_object(workspace / relative)
+        except context_guard.MapError as exc:
+            checks.append(_check("fail", label, str(exc)))
+            continue
+        if context_guard._settings_has_managed_hooks(settings):
+            checks.append(_installed_check(label, runtime, projects))
+        else:
+            checks.append(_check("warn", label, "not installed in this workspace", again))
+    return checks
+
+
 def _project_checks(project: Path) -> list[dict[str, str]]:
     checks = []
     try:
@@ -331,7 +391,7 @@ def _project_checks(project: Path) -> list[dict[str, str]]:
     except context_guard.ProfileError as exc:
         checks.append(_check("fail", "Profile", str(exc), "Fix .app-context/profile.json"))
 
-    for label, relative in (("Claude Code hooks", ".claude/settings.json"), ("Gemini CLI hooks", ".gemini/settings.json")):
+    for runtime, label, relative in HOOK_RUNTIMES:
         path = project / relative
         try:
             settings = context_guard._load_settings_object(path) if path.is_file() else {}
@@ -351,7 +411,7 @@ def _project_checks(project: Path) -> list[dict[str, str]]:
             checks.append(_check("warn", label, "older format that runs a script by absolute path",
                                  f"{context_guard.CLI_COMMAND} upgrade --project ."))
         else:
-            checks.append(_check("ok", label, "installed"))
+            checks.append(_installed_check(label, runtime, [project]))
 
     agents_md = project / "AGENTS.md"
     text = agents_md.read_text(encoding="utf-8") if agents_md.is_file() else ""
@@ -417,7 +477,9 @@ def run_doctor(home: Path, package_root: Path, project: Path | None) -> dict[str
     if not detected_any:
         checks.append(_check("info", "Agents", "none detected; manual use needs only the command"))
 
-    if project is not None:
+    if project is not None and context_guard.workspace_projects(project):
+        checks.extend(_workspace_checks(project))
+    elif project is not None:
         checks.extend(_project_checks(project))
 
     worst = "fail" if any(c["status"] == "fail" for c in checks) else (
@@ -500,7 +562,7 @@ def _cmd_uninstall(args: argparse.Namespace, home: Path, package_root: Path) -> 
     for step in project_plan:
         word = "delete (only Context Guardian content)" if step["action"] == "delete-file" else "remove Context Guardian entries"
         out.append(f"  {project / step['target']}: {word}")
-    if project is not None:
+    if project is not None and (project / ".app-context").is_dir():
         out.append(f"  {project / '.app-context'}: kept (your profile, map and notes; delete it yourself if unwanted)")
     changes = [s for s in agent_plan if s["action"] == "remove"] + project_plan
     payload = {"agents": agent_plan, "project": _public(project_plan)}
@@ -520,7 +582,8 @@ def _cmd_uninstall(args: argparse.Namespace, home: Path, package_root: Path) -> 
 
 
 def _cmd_doctor(args: argparse.Namespace, home: Path, package_root: Path) -> tuple[int, dict[str, Any], list[str]]:
-    project = args.project.expanduser().resolve() if args.project else _find_project(Path.cwd().resolve())
+    here = Path.cwd().resolve()
+    project = args.project.expanduser().resolve() if args.project else _find_project(here) or _find_workspace(here)
     report = run_doctor(home, package_root, project)
     out = [f"Context Guardian doctor (version {report['version']})", ""]
     for check in report["checks"]:

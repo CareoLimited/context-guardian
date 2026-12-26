@@ -33,6 +33,12 @@ This detects stacks and feature directories, writes the profile and skeleton doc
 adds Claude Code and Gemini CLI hooks plus a Codex `AGENTS.md` block, adds a
 `.gitignore` block for run state, and builds the map. It only proposes validation
 commands that exist (for example package.json scripts); review the `notes` it returns.
+`coverage` says how many source files belong to a feature: propose triggers for the files
+it lists as missing.
+
+Hooks run only when the agent is started in the application's own folder. For sessions in
+a parent folder that holds several onboarded applications:
+`context-guardian bootstrap --workspace <parent-folder>`.
 
 Onboarded with an older Context Guardian version:
 
@@ -59,17 +65,22 @@ If the command is missing, tell the user and continue without it.
    to notes.
 3. While editing: identify the affected feature, shared contracts, platform twins,
    and migrations. Preserve curated invariants; if the request conflicts with one,
-   say so instead of weakening it. Source files and test results are ground truth;
+   say so instead of weakening it. Editing the profile or a rule, or deleting any curated
+   file, is reported to the user at the end. Source files and test results are ground truth;
    the map is a navigation aid.
 4. Before the final response: `context-guardian finish --project <path> --run <run_id>`.
    It refreshes the generated map itself.
-   - `allow`: done.
+   - `allow`: no issue, but not yet "nothing affected". If `untouched_features` lists
+     features, they use the code you changed: open the files in their `used_by` (and their
+     note) if you have not considered them, then finish. With hooks this arrives once as a
+     short note; it is information, not an error.
    - `retry`: an error-level issue. Fix it and run `finish` again.
    - `report` with `user_action_required`: describe the findings to the user in plain
      language and ask before changing anything. Never repair a reported warning unasked,
      and never present an unresolved result as clean.
 5. Run the profile's quick or full validation commands in proportion to the change risk.
-   Only `safe`-tier commands may run without asking (see `inspect-safety`). Never run
+   Only `safe`-tier commands may run without asking (see `inspect-safety --project`, which
+   also reads package.json scripts). Never run
    `context-guardian trust` yourself: approving a command is the user's decision.
 
 Keep reports short. Do not load unrelated feature maps, generated inventories, or

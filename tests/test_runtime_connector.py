@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 # The suite creates throwaway git repositories and commits into them. Without an
 # identity in the environment, `git commit` exits 128 on any machine that has no
@@ -507,6 +508,200 @@ class ShapedOutputTests(unittest.TestCase):
                     self.assertEqual(json.loads(proc.stdout), {}, f"{runtime} {event}")
             self.assertFalse((project / ".app-context").exists())
             self.assertEqual(sorted(p.name for p in project.iterdir()), [".git", "README.md"])
+
+
+def _git(project: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(project), *args], check=True, stdout=subprocess.DEVNULL)
+
+
+def _shop(project: Path) -> Path:
+    """`src/profile/settings.ts` uses `src/checkout/pay.ts`; everything is committed and mapped."""
+    profile = {
+        "schema_version": 1, "app_id": "example-app", "display_name": "Example App",
+        "global_invariants": [".app-context/invariants/product.md"],
+        "features": [
+            {"id": "checkout", "triggers": ["src/checkout/**"], "references": [".app-context/features/checkout.md"]},
+            {"id": "profile", "triggers": ["src/profile/**"], "references": [".app-context/features/profile.md"]},
+        ],
+    }
+    for relative, text in {
+        "src/checkout/pay.ts": "export function saveCard() {}\n",
+        "src/checkout/tax.ts": "export function tax() {}\n",
+        "src/profile/settings.ts": 'import { saveCard } from "../checkout/pay";\nimport { tax } from "../checkout/tax";\n'
+                                   "export const save = () => saveCard() + tax();\n",
+        ".app-context/profile.json": json.dumps(profile),
+        ".app-context/invariants/product.md": "Never charge twice.\n",
+        ".app-context/features/checkout.md": "Checkout.\n",
+        ".app-context/features/profile.md": "Profile.\n",
+        ".gitignore": ".app-context/runs/\n",
+    }.items():
+        path = project / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    guard = _load_engine()
+    guard.write_application_map(project, guard.build_application_map(project))
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    _git(project, "add", ".")
+    _git(project, "commit", "-q", "-m", "init")
+    return project
+
+
+def _hook(folder: Path, runtime: str, event: str, session: str = "s", **payload) -> dict:
+    env = {**_shaped_env(), "CLAUDE_PROJECT_DIR": str(folder), "GEMINI_PROJECT_DIR": str(folder)}
+    proc = subprocess.run(
+        [sys.executable, str(MODULE_PATH), "--runtime", runtime, "--event", event],
+        input=json.dumps({"session_id": session, **payload}), check=True, stdout=subprocess.PIPE,
+        text=True, env=env, cwd=str(folder),
+    )
+    return json.loads(proc.stdout)
+
+
+class UntouchedFeatureNoteTests(unittest.TestCase):
+    def _turn(self, project: Path, edits: dict[str, str], runtime: str = "claude-code") -> dict:
+        start, stop = ("UserPromptSubmit", "Stop") if runtime == "claude-code" else ("BeforeAgent", "AfterAgent")
+        _hook(project, runtime, start)
+        for relative, text in edits.items():
+            (project / relative).write_text(text, encoding="utf-8")
+        return _hook(project, runtime, stop)
+
+    def test_claude_code_hears_it_once_without_being_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(Path(directory).resolve())
+            stop = self._turn(project, {"src/checkout/pay.ts": "export function saveCard() { return 1; }\n"})
+            self.assertNotIn("decision", stop)
+            self.assertEqual(stop["hookSpecificOutput"]["hookEventName"], "Stop")
+            note = stop["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("src/profile/settings.ts uses src/checkout/pay.ts", note)
+            self.assertIn(".app-context/features/profile.md", note)
+            self.assertLess(len(note), 700)
+
+            # The pass that follows the note ends the turn.
+            self.assertEqual(_hook(project, "claude-code", "Stop", stop_hook_active=True), {})
+            self.assertEqual(_hook(project, "claude-code", "Stop", stop_hook_active=True), {})
+            # The same file in the next turn is not news; another file is.
+            self.assertEqual(self._turn(project, {"src/checkout/pay.ts": "export function saveCard() { return 2; }\n"}), {})
+            other = self._turn(project, {"src/checkout/tax.ts": "export function tax() { return 2; }\n"})
+            self.assertIn("src/checkout/tax.ts", other["hookSpecificOutput"]["additionalContext"])
+
+    def test_edits_made_after_the_note_are_still_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(Path(directory).resolve())
+            self._turn(project, {"src/checkout/pay.ts": "export function saveCard() { return 1; }\n"})
+            (project / ".app-context/invariants/product.md").write_text("", encoding="utf-8")
+            stop = _hook(project, "claude-code", "Stop", stop_hook_active=True)
+            self.assertEqual(stop["decision"], "block")
+            self.assertIn("product.md", stop["reason"])
+            self.assertEqual(_hook(project, "claude-code", "Stop", stop_hook_active=True), {})
+
+    def test_gemini_shows_it_and_hands_it_to_the_next_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(Path(directory).resolve())
+            stop = self._turn(project, {"src/checkout/pay.ts": "export function saveCard() { return 1; }\n"}, "gemini-cli")
+            self.assertNotIn("decision", stop)
+            self.assertIn("src/profile/settings.ts", stop["systemMessage"])
+            start = _hook(project, "gemini-cli", "BeforeAgent")
+            self.assertIn("src/profile/settings.ts", start["hookSpecificOutput"]["additionalContext"])
+            self.assertEqual(_hook(project, "gemini-cli", "BeforeAgent"), {})
+
+    def test_an_edited_feature_note_is_mentioned_once(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(Path(directory).resolve())
+            stop = self._turn(project, {".app-context/features/checkout.md": "New.\n"})
+            self.assertIn("features/checkout.md", stop["hookSpecificOutput"]["additionalContext"])
+            _hook(project, "claude-code", "Stop")
+            self.assertEqual(self._turn(project, {".app-context/features/checkout.md": "Newer.\n"}), {})
+
+    def test_deleting_the_profile_is_reported_and_then_the_project_is_left_alone(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(Path(directory).resolve())
+            _hook(project, "claude-code", "UserPromptSubmit")
+            (project / ".app-context/profile.json").unlink()
+            stop = _hook(project, "claude-code", "Stop")
+            self.assertEqual(stop["decision"], "block")
+            self.assertIn("profile.json (deleted)", stop["reason"])
+            runs = len(list((project / ".app-context/runs").glob("run-*.json")))
+            self.assertEqual(_hook(project, "claude-code", "UserPromptSubmit"), {})
+            self.assertEqual(len(list((project / ".app-context/runs").glob("run-*.json"))), runs)
+
+
+class WorkspaceTests(unittest.TestCase):
+    def _workspace(self, directory: str) -> Path:
+        workspace = Path(directory).resolve() / "product"
+        for name in ("ios", "android"):
+            _shop(workspace / name)
+        return workspace
+
+    def test_session_in_the_parent_folder_checks_only_the_changed_application(self) -> None:
+        guard = _load_engine()
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = self._workspace(directory)
+            proc = subprocess.run(
+                [sys.executable, str(MODULE_PATH.with_name("context_guard.py")), "bootstrap", "--workspace", str(workspace)],
+                check=True, stdout=subprocess.PIPE, text=True,
+            )
+            result = json.loads(proc.stdout)
+            self.assertEqual(result["projects"], ["android", "ios"])
+            again = guard.bootstrap_workspace(workspace)
+            self.assertEqual({action["change"] for action in again["actions"]}, {"unchanged"})
+            settings = json.loads((workspace / ".claude/settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(settings["hooks"]["Stop"][0]["hooks"][0]["command"],
+                             "context-guardian hook --runtime claude-code --event Stop")
+
+            self.assertEqual(_hook(workspace, "claude-code", "UserPromptSubmit"), {})
+            for name in ("ios", "android"):
+                self.assertEqual(len(list((workspace / name / ".app-context/runs").glob("run-*.json"))), 1)
+            (workspace / "ios/src/checkout/pay.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            note = _hook(workspace, "claude-code", "Stop")["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("In ios/:", note)
+            self.assertNotIn("In android/:", note)
+            self.assertEqual(_hook(workspace, "claude-code", "Stop"), {})
+
+            _hook(workspace, "claude-code", "UserPromptSubmit")
+            (workspace / "ios/.app-context/invariants/product.md").unlink()
+            (workspace / "android/lonely.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            stop = _hook(workspace, "claude-code", "Stop")
+            self.assertEqual(stop["decision"], "block")
+            for text in ("In ios/:", "product.md (deleted)", "In android/:", "unmapped-change"):
+                self.assertIn(text, stop["reason"])
+            self.assertEqual(_hook(workspace, "claude-code", "Stop"), {})
+
+    def test_workspace_list_cannot_lead_outside_its_folder(self) -> None:
+        guard = _load_engine()
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = self._workspace(directory)
+            _shop(workspace.parent / "other")
+            (workspace / guard.WORKSPACE_RELATIVE_PATH).write_text(
+                json.dumps({"projects": ["../other", str(workspace.parent / "other"), ".", 3, "ios"]}), encoding="utf-8")
+            self.assertEqual(guard.workspace_projects(workspace), [workspace / "ios"])
+
+    def test_home_folder_and_everything_above_it_are_refused(self) -> None:
+        guard = _load_engine()
+        with tempfile.TemporaryDirectory() as directory:
+            home = self._workspace(directory)
+            with mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}):
+                folders = [Path("~"), home, home.parent, Path(home.anchor)]
+                try:
+                    (home.parent / "link").symlink_to(home, target_is_directory=True)
+                    folders.append(home.parent / "link")
+                except OSError:
+                    pass  # Windows without the privilege to create links
+                for folder in folders:
+                    with self.assertRaisesRegex(guard.ProfileError, "home folder"):
+                        guard.bootstrap_workspace(folder)
+                self.assertFalse((home / ".claude").exists())
+                self.assertFalse((home / guard.WORKSPACE_RELATIVE_PATH).exists())
+                _shop(home / "dev/app")
+                self.assertEqual(guard.bootstrap_workspace(home / "dev")["projects"], ["app"])
+
+    def test_folder_without_applications_is_refused(self) -> None:
+        guard = _load_engine()
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(guard.ProfileError, "no onboarded application"):
+                guard.bootstrap_workspace(Path(directory))
+            self.assertEqual(list(Path(directory).iterdir()), [])
+            project = _shop(Path(directory).resolve() / "app")
+            with self.assertRaisesRegex(guard.ProfileError, "an application itself"):
+                guard.bootstrap_workspace(project)
 
 
 if __name__ == "__main__":

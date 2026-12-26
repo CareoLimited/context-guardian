@@ -17,8 +17,9 @@ Keeps coding agents inside your application's map.
 
 Before an agent edits, Context Guardian tells it which features, invariants, and checks a
 task touches. When the agent finishes, it compares what changed against that map and
-reports what the agent missed: a feature that imports the code it changed, a platform
-twin it did not update, a business rule it should not have weakened.
+reports what the agent missed: a feature that uses the code it changed, an import left
+without its file, a platform twin it did not update, a business rule that was edited or
+deleted along the way.
 
 It works with Claude Code, Gemini CLI, Codex, Cursor, GitHub Copilot, and other agents
 that read skills or `AGENTS.md`, and from a plain terminal with no agent at all. The
@@ -58,8 +59,22 @@ context-guardian doctor
 ```
 
 `bootstrap` detects your stack and feature folders, writes `.app-context/`, builds the
-map, and adds the integration files listed below. Review `.app-context/profile.json` and
-commit it with the rest.
+map, and adds the integration files listed below. It ends with how much of your source
+belongs to a feature ("87 of 124 source files"). Review `.app-context/profile.json`, add
+triggers for what is missing, and commit it with the rest.
+
+**Start the agent in the application's folder.** Agents read hooks only from the folder
+they are started in, not from folders below it. If you work from a folder that holds
+several applications, such as the iOS and Android repositories of one product, onboard
+each of them and then add the hooks there:
+
+```bash
+context-guardian bootstrap --workspace path/to/parent-folder
+```
+
+Your home folder is refused: hooks there would run in every project.
+
+`context-guardian doctor` tells you when hooks are installed but have never started a task.
 
 ## What each agent gets
 
@@ -78,7 +93,21 @@ unchecked. It never blocks anyone.
 ## What a check looks like
 
 An agent changes `src/checkout/pay.ts`. `src/profile/settings.ts` imports it, so at the
-end of the turn Context Guardian selects both features and their notes:
+end of the turn Claude Code gets a short note, without being blocked:
+
+```text
+Context Guardian: features you did not edit use the code you changed.
+- profile: src/profile/settings.ts uses src/checkout/pay.ts (note: .app-context/features/profile.md)
+This is information, not an error. If you have not considered them yet, check that they ...
+```
+
+Each pair of affected feature and changed file is mentioned once per session. Claude Code
+answers the note with one short extra pass, so expect that pass on many turns that change
+code other features use.
+
+Gemini CLI has no such channel at the end of a turn: it shows you the note and gives it to
+the agent with your next prompt. Agents that run `finish` themselves find the same in its
+answer:
 
 ```json
 {
@@ -86,15 +115,18 @@ end of the turn Context Guardian selects both features and their notes:
   "changed_files": ["src/checkout/pay.ts"],
   "selected_features": [
     { "id": "checkout", "matched_by": ["trigger", "impact"], "impact_hop": 1 },
-    { "id": "profile",  "matched_by": ["impact"],            "impact_hop": 2 }
+    { "id": "profile",  "matched_by": ["impact"],            "impact_hop": 2,
+      "used_by": [{ "file": "src/profile/settings.ts", "changed": "src/checkout/pay.ts" }] }
   ],
+  "untouched_features": ["profile"],
   "read": [".app-context/features/checkout.md", ".app-context/features/profile.md",
            ".app-context/invariants/product.md"],
   "validation_plan": [{ "command": "npm run typecheck", "safety": { "tier": "safe" } }]
 }
 ```
 
-(Shortened.) Errors send the agent back for another pass, a bounded number of times.
+(Shortened.) The changed features and the three nearest affected ones are selected; any
+others are listed by name. Errors send the agent back for another pass, a bounded number of times.
 Warnings are handed to you with the instruction to explain them and ask before changing
 anything.
 
@@ -109,14 +141,18 @@ anything.
   runs/ findings.json watcher.json   per-turn state                               (ignored)
 ```
 
-Curated files are yours; Context Guardian never rewrites them. The map is regenerated
-from the code.
+Curated files are yours; Context Guardian never rewrites them, and tells you when an agent
+edits the profile or a rule, or deletes any of them. The map is regenerated from the code.
 
 ## Safety
 
 - **Commands.** Validation commands are classified as `safe`, `requires-approval`, or
   `disallowed`, segment by segment, the way a shell would run them. Agents may run only
-  `safe` commands unasked. Publishing and pushing are always disallowed.
+  `safe` commands unasked. Publishing and pushing are always disallowed. A package script
+  with a check's name, such as `npm run lint`, is read together with the scripts it calls:
+  a name like `lint:fix` or `test-and-deploy`, or a known command in it that writes,
+  deletes, deploys or pushes, needs approval. Programs it starts (`node scripts/x.js`, a
+  Makefile) are not read, so `safe` means "looks like a check", not "proven harmless".
   `context-guardian inspect-safety --command "<cmd>"` shows the verdict.
 - **Trust stays with you.** A repository can *ask* to trust a project-specific check in
   `commands.trusted`; it takes effect only after you approve it on your machine with
@@ -131,6 +167,7 @@ from the code.
 | Command | What it does |
 |---|---|
 | `bootstrap` / `upgrade` | Onboard an application; bring an older setup up to date |
+| `bootstrap --workspace` | Hooks for a folder that holds several onboarded applications |
 | `begin` / `finish` / `abort` | Start and check a task (hooks do this for you) |
 | `preflight-intent --intent "<task>"` | Which features and notes a task description points to |
 | `inspect` | Context for the current diff |

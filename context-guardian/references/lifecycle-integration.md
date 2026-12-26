@@ -63,7 +63,16 @@ context-guardian hook [--project <path>] --runtime claude-code|gemini-cli|generi
   `systemMessage` is shown to the user, not the agent.
 - **Gemini CLI**: `BeforeAgent` -> `begin`, `AfterAgent` -> `finish`; `decision: "deny"`
   with `reason` requests another pass.
-- **Outcomes at completion**: `allow` ends the turn silently. `retry` (error-level issue)
+- **Outcomes at completion**: `allow` ends the turn silently, unless the change reaches a
+  feature nobody edited or a feature note was edited. Then the agent gets one short note:
+  in Claude Code as `hookSpecificOutput.additionalContext`, its non-error feedback at `Stop`
+  (the agent gets one more pass, nothing is blocked); in Gemini CLI, where only `deny`
+  reaches the agent at the end of a turn, as `systemMessage` for the user and as
+  `additionalContext` of the next `BeforeAgent`. After the note the Claude Code run stays
+  open for the `Stop` that follows, so edits made in that pass are checked too; that `Stop`
+  never produces a second note. A session hears about each pair of affected feature and
+  changed file, and about each edited note, once (`notes_session_<id>.json`), so a session that
+  keeps changing new files can get the extra pass on most code turns. `retry` (error-level issue)
   blocks with the issues and the references to read. `report` (warnings, or errors after
   the retry cap) blocks exactly once with the instruction to describe the findings to the
   user and ask; the run mapping is cleared first, so the follow-up completion event finds
@@ -72,7 +81,15 @@ context-guardian hook [--project <path>] --runtime claude-code|gemini-cli|generi
   internal result (run ID, issues, run status) instead of the runtime-shaped output.
 - **Project resolution**: `--project` is optional. The connector uses `--project`, then
   `CLAUDE_PROJECT_DIR` / `GEMINI_PROJECT_DIR`, then the payload `cwd`, then the working
-  directory, and walks up to the nearest `.app-context/profile.json`.
+  directory, and walks up to the nearest `.app-context/profile.json`. A completion event
+  also accepts a folder with an open run of the same session, so a turn that deleted the
+  profile is still checked.
+- **Workspaces**: runtimes read hooks only from the folder a session was started in.
+  `context-guardian bootstrap --workspace <folder>` installs the same hooks in a folder
+  above onboarded applications and lists them in `.context-guardian-workspace.json`
+  (relative paths; entries that lead outside the folder are ignored). A hook started there
+  opens one run per listed application and answers once, with each text headed
+  `In <application>/:`. An application without changes adds nothing.
 - **Automatic preflight**: Start events route the supplied prompt and inject only the
   bounded feature, file, reference, and validation selection into that turn.
 - **Session state**: Persists collision-resistant session-to-run mappings atomically
@@ -127,7 +144,10 @@ pre-existing work:
 - current commit when one exists;
 - tracked staged and unstaged paths;
 - untracked paths;
-- content identity for dirty paths needed to detect subsequent modification;
+- content identity for dirty and untracked paths needed to detect subsequent modification
+  (untracked files over 5 MB, or past 100 MB in total, are compared by size and time);
+- content identity of the profile, the rules and the feature notes, whether or not git
+  tracks them;
 - profile identity and engine/schema version;
 - runtime, session, turn, and parent-run identifiers when supplied;
 - timestamp and retry count.
@@ -135,6 +155,25 @@ pre-existing work:
 Do not store the complete user prompt by default. A non-reversible prompt digest or
 runtime-provided turn identifier is sufficient for correlation unless a later
 documented privacy decision authorizes more.
+
+Git paths are taken relative to the application, which may be a subdirectory of its
+repository, and without rename detection, so a moved file counts under both names.
+
+## Removed Code and Edited Rules
+
+`finish` refreshes the map before it evaluates a task. What the refresh drops about the
+changed files (deleted or moved files, removed functions, and the links from files that did
+not change) is kept for the evaluation and, while the run is open, in its record as
+`impact_carryover`.
+
+Two warnings follow from this and from the baseline:
+
+- `broken-import`: a local import lost its target. Before it is reported the directory is
+  checked, because bundlers resolve more than the map does (platform files, `.js` written
+  for `.ts`, scaled images).
+- `context-files-changed`: the profile or a rule changed, or any curated file was deleted. An
+  edited feature note is only mentioned in the note above, since keeping it up to date is
+  part of ordinary work. New files are not reported.
 
 ## Background Monitoring
 
@@ -213,7 +252,16 @@ Commands are classified into three deterministic safety tiers:
   `jest`, `tsc`, `eslint`, `ruff`, `cargo test`, `go test`, `swift test`, ...) or a
   package-manager script whose *name* is a verification name (`npm test`, `yarn lint`,
   `pnpm run typecheck`). A verification word elsewhere in a command (`node deploy-test.js`)
-  is not enough. The body of a package script is repository-defined: `safe` means
+  is not enough. A name that also says it changes something (`lint:fix`, `test-and-deploy`,
+  `verify:publish`, Gradle `lintFix` or `checkAndRelease`) needs approval, and so does `--fix`,
+  `--fix=true` or `-u` passed to a script. When the project is known, package.json is read
+  too: the script, its `pre` and `post` scripts and the scripts it calls must not contain a
+  command known to write files, delete, deploy, publish or push. Programs are also recognised
+  behind `yarn`, `pnpm exec`, `npx`, `sh -c`, `( )`, `{ }`, `if` and wrappers such as
+  `cross-env` or `timeout`. Not seen: what a started program or file does
+  (`node scripts/x.js`, `bash x.sh`, `node -e "..."`, a Makefile target), tasks of `turbo`, `nx` and
+  similar runners, scripts of another package.json, `case` branches, and tools that are not on the lists.
+  A command that is merely unknown does not count against the script, so `safe` still means
   "conventionally a check", not "proven harmless". `*:audit` scripts are not safe by name (some
   write reports); a person can approve a verified read-only one on their machine with
   `context-guardian trust` (see `profile-schema.md`, `commands.trusted`);

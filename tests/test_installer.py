@@ -178,6 +178,16 @@ class CliTests(unittest.TestCase):
             self.assertEqual(report["project"], str(project.resolve()))
             self.assertEqual(checks["Claude Code skill"], "warn")  # detected, not installed yet
             self.assertEqual(checks["Profile"], "ok")
+            # Installed is not the same as running: no hook has opened a task yet.
+            self.assertEqual(checks["Claude Code hooks"], "info")
+            context_guard.begin_run(project, runtime="generic")
+            hooks = [c for c in installer.run_doctor(home, context_guard.PACKAGE_ROOT, project)["checks"]
+                     if c["check"] == "Claude Code hooks"][0]
+            self.assertIn("no task was started by this hook", hooks["detail"])
+            self.assertIn("bootstrap --workspace", hooks["fix"])
+            context_guard.begin_run(project, runtime="claude-code")
+            checks = {c["check"]: c["status"]
+                      for c in installer.run_doctor(home, context_guard.PACKAGE_ROOT, project)["checks"]}
             self.assertEqual(checks["Claude Code hooks"], "ok")
             self.assertEqual(checks["AGENTS.md instructions"], "ok")
             self.assertNotIn("Cursor skill", checks)  # not used on this machine
@@ -238,6 +248,27 @@ class ProjectRemovalTests(unittest.TestCase):
             self.assertEqual((project / "AGENTS.md").read_text(encoding="utf-8"), "# Team rules\n")
             self.assertEqual((project / ".gitignore").read_text(encoding="utf-8"), "node_modules/\n")
             self.assertTrue((project / ".app-context" / "profile.json").is_file())
+
+
+class WorkspaceSetupTests(unittest.TestCase):
+    def test_doctor_and_uninstall_cover_a_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve() / "home"
+            home.mkdir()
+            workspace = Path(directory).resolve() / "product"
+            app = workspace / "ios"
+            (app / "src" / "auth").mkdir(parents=True)
+            (app / "src" / "auth" / "login.ts").write_text("export const a = 1;\n", encoding="utf-8")
+            context_guard.bootstrap_project(app, setup_hooks=False)
+            context_guard.bootstrap_workspace(workspace)
+            context_guard.begin_run(app, runtime="claude-code")
+            checks = {c["check"]: c for c in installer.run_doctor(home, context_guard.PACKAGE_ROOT, workspace)["checks"]}
+            self.assertEqual(checks["Workspace"]["detail"], "covers ios")
+            self.assertEqual(checks["Claude Code hooks"]["status"], "ok")
+            self.assertEqual(checks["Gemini CLI hooks"]["status"], "info")
+
+            installer.apply_project_removal(workspace, installer.plan_project_removal(workspace))
+            self.assertEqual([p.name for p in workspace.rglob("*") if p.is_file() and app not in p.parents], [])
 
 
 if __name__ == "__main__":

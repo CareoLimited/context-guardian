@@ -50,22 +50,23 @@ def _write_json_atomic(path: Path, value: dict[str, Any]) -> None:
         raise
 
 
-def save_session_run_mapping(project: Path, session_id: str, run_id: str) -> None:
+def save_session_run_mapping(project: Path, session_id: str, run_id: str, **extra: Any) -> None:
     runs_dir = context_guard.project_write_path(project, context_guard.RUNS_RELATIVE_PATH)
     runs_dir.mkdir(parents=True, exist_ok=True)
     mapping_file = context_guard.project_write_path(project, runs_dir / _safe_session_filename(session_id))
-    _write_json_atomic(mapping_file, {"session_id": session_id, "run_id": run_id})
+    _write_json_atomic(mapping_file, {"session_id": session_id, "run_id": run_id, **extra})
+
+
+def _load_session_file(project: Path, name: str) -> dict[str, Any]:
+    try:
+        data = json.loads((project / context_guard.RUNS_RELATIVE_PATH / name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def load_session_run_mapping(project: Path, session_id: str) -> str | None:
-    mapping_file = project / context_guard.RUNS_RELATIVE_PATH / _safe_session_filename(session_id)
-    if not mapping_file.is_file():
-        return None
-    try:
-        data = json.loads(mapping_file.read_text(encoding="utf-8"))
-        return data.get("run_id")
-    except Exception:
-        return None
+    return _load_session_file(project, _safe_session_filename(session_id)).get("run_id")
 
 
 def clear_session_run_mapping(project: Path, session_id: str) -> None:
@@ -74,6 +75,58 @@ def clear_session_run_mapping(project: Path, session_id: str) -> None:
         (runs_dir / _safe_session_filename(session_id)).unlink(missing_ok=True)
     except (OSError, context_guard.MapError):
         pass
+
+
+def _notes_filename(session_id: str) -> str:
+    return "notes_" + _safe_session_filename(session_id)
+
+
+def _take_turn_note(project: Path, session_id: str, finish_res: dict[str, Any]) -> str:
+    """The end-of-turn note about affected features and edited notes, once.
+
+    A session hears about each pair of affected feature and changed file, and
+    about each edited feature note, one time, however many turns keep editing
+    that file.
+    """
+    state = _load_session_file(project, _notes_filename(session_id))
+    told = [key for key in state.get("told", []) if isinstance(key, str)]
+    before = len(told)
+
+    def is_new(keys: list[str]) -> bool:
+        unknown = [key for key in dict.fromkeys(keys) if key not in told]
+        told.extend(unknown)
+        return bool(unknown)
+
+    features = [
+        item for item in context_guard.untouched_features(finish_res.get("selected_features", []))
+        if is_new([f"{item['id']}|{use['changed']}" for use in item.get("used_by", [])] or [item["id"]])
+    ]
+    edited = [
+        item["path"] for item in finish_res.get("context_files", [])
+        if item["kind"] == "note" and item["change"] == "changed" and is_new([item["path"]])
+    ]
+    if len(told) == before:
+        return ""
+    state["told"] = told[-1000:]
+    path = context_guard.project_write_path(
+        project, context_guard.RUNS_RELATIVE_PATH / _notes_filename(session_id)
+    )
+    _write_json_atomic(path, state)
+    return context_guard.turn_note(project, features, finish_res.get("also_affected_features", []), edited)
+
+
+def _set_pending_note(project: Path, session_id: str, note: str | None) -> str | None:
+    """Keep a note for the next turn (or, with None, collect the one kept)."""
+    name = _notes_filename(session_id)
+    state = _load_session_file(project, name)
+    pending = state.pop("pending", None)
+    if note:
+        state["pending"] = note
+    if note or pending:
+        _write_json_atomic(
+            context_guard.project_write_path(project, context_guard.RUNS_RELATIVE_PATH / name), state
+        )
+    return pending if isinstance(pending, str) else None
 
 
 def _findings_context(project: Path) -> str | None:
@@ -192,7 +245,7 @@ def _retry_result(run_id: str, finish_res: dict[str, Any], decision: str) -> dic
 
 
 def _report_result(
-    run_id: str, finish_res: dict[str, Any], blocking_decision: str
+    run_id: str, finish_res: dict[str, Any], blocking_decision: str, note: str = ""
 ) -> dict[str, Any]:
     """Hand a finished run's findings to the agent without deciding for the user.
 
@@ -215,6 +268,7 @@ def _report_result(
             f"Context Guardian: {finish_res['summary']}",
             _issues_text(issues),
             instruction + " Then end your turn.",
+            note,
         )
         if piece
     )
@@ -267,18 +321,30 @@ def handle_claude_code_event(
         max_retries = int(payload.get("max_retries", context_guard.DEFAULT_MAX_RETRIES))
         finish_res = context_guard.finish_run(project, run_id, max_retries=max_retries)
 
-        if finish_res["decision"] == "allow":
-            clear_session_run_mapping(project, session_id)
-            return {
-                "decision": "allow",
-                "run_id": run_id,
-                "summary": finish_res["summary"],
-            }
-        elif finish_res["decision"] == "retry":
+        if finish_res["decision"] == "retry":
             return _retry_result(run_id, finish_res, "block")
+
+        # One note per turn at most: the Stop that follows it finds `noted` set.
+        noted = _load_session_file(project, _safe_session_filename(session_id)).get("noted")
+        note = "" if noted else _take_turn_note(project, session_id, finish_res)
+        if finish_res["decision"] != "allow":
+            clear_session_run_mapping(project, session_id)
+            return _report_result(run_id, finish_res, "block", note)
+
+        result = {
+            "decision": "allow",
+            "run_id": run_id,
+            "summary": finish_res["summary"],
+        }
+        if note:
+            # `additionalContext` is Claude Code's non-error feedback at the end
+            # of a turn: nothing is blocked, the agent gets one more pass. The
+            # run stays open so that what it edits in that pass is checked too.
+            save_session_run_mapping(project, session_id, run_id, noted=True)
+            result["hookSpecificOutput"] = {"hookEventName": "Stop", "additionalContext": note}
         else:
             clear_session_run_mapping(project, session_id)
-            return _report_result(run_id, finish_res, "block")
+        return result
 
     return {"decision": "allow", "warning": f"unhandled event: {event}"}
 
@@ -300,7 +366,11 @@ def handle_gemini_cli_event(
         }
         pieces = [
             piece
-            for piece in (_findings_context(project), _preflight_context(project, payload))
+            for piece in (
+                _set_pending_note(project, session_id, None),
+                _findings_context(project),
+                _preflight_context(project, payload),
+            )
             if piece
         ]
         if pieces:
@@ -318,18 +388,25 @@ def handle_gemini_cli_event(
         max_retries = int(payload.get("max_retries", context_guard.DEFAULT_MAX_RETRIES))
         finish_res = context_guard.finish_run(project, run_id, max_retries=max_retries)
 
-        if finish_res["decision"] == "allow":
-            clear_session_run_mapping(project, session_id)
-            return {
-                "decision": "allow",
-                "run_id": run_id,
-                "summary": finish_res["summary"],
-            }
-        elif finish_res["decision"] == "retry":
+        if finish_res["decision"] == "retry":
             return _retry_result(run_id, finish_res, "deny")
-        else:
-            clear_session_run_mapping(project, session_id)
-            return _report_result(run_id, finish_res, "deny")
+
+        clear_session_run_mapping(project, session_id)
+        note = _take_turn_note(project, session_id, finish_res)
+        if finish_res["decision"] != "allow":
+            return _report_result(run_id, finish_res, "deny", note)
+        result = {
+            "decision": "allow",
+            "run_id": run_id,
+            "summary": finish_res["summary"],
+        }
+        if note:
+            # At the end of a turn Gemini CLI offers only `deny`, which rejects
+            # the answer. The person sees the note now; the agent gets it with
+            # the next prompt.
+            _set_pending_note(project, session_id, note)
+            result["systemMessage"] = note
+        return result
 
     return {"decision": "allow", "warning": f"unhandled event: {event}"}
 
@@ -357,13 +434,15 @@ COMPLETION_EVENTS = ("Stop", "AfterAgent", "finish", "stop")
 CLAUDE_OUTPUT_KEYS = ("continue", "stopReason", "suppressOutput", "systemMessage", "hookSpecificOutput")
 
 
-def resolve_project(explicit: Path | None, payload: dict[str, Any]) -> Path:
-    """Find the onboarded project for a hook invocation.
+def resolve_targets(
+    explicit: Path | None, payload: dict[str, Any], event: str | None
+) -> tuple[Path, list[Path]]:
+    """Find what a hook invocation covers: (starting folder, applications).
 
     Order: explicit `--project`, the runtime's project variables, the payload
-    `cwd`, then the process working directory. The nearest ancestor holding
-    `.app-context/profile.json` wins, so a session started in a subdirectory
-    still reaches its project.
+    `cwd`, then the process working directory. The nearest ancestor that is an
+    application or a workspace wins, so a session started in a subdirectory
+    still reaches its project. No applications means nothing to guard.
     """
     candidates: list[str] = []
     if explicit is not None and str(explicit).strip():
@@ -375,10 +454,54 @@ def resolve_project(explicit: Path | None, payload: dict[str, Any]) -> Path:
         candidates.append(payload["cwd"])
     candidates.append(os.getcwd())
     start = Path(candidates[0]).expanduser().resolve()
-    for directory in (start, *start.parents):
+    session_id = str(payload.get("session_id") or payload.get("sessionId") or "default")
+
+    def guarded(directory: Path) -> bool:
         if (directory / context_guard.PROFILE_RELATIVE_PATH).is_file():
-            return directory
-    return start
+            return True
+        # A turn that deleted the profile still has its open run: check it.
+        return event in COMPLETION_EVENTS and load_session_run_mapping(directory, session_id) is not None
+
+    for directory in (start, *start.parents):
+        if guarded(directory):
+            return directory, [directory]
+        listed = context_guard.workspace_projects(directory)
+        if listed:
+            return directory, [project for project in listed if guarded(project)]
+    return start, []
+
+
+def merge_results(folder: Path, results: list[tuple[Path, dict[str, Any]]]) -> dict[str, Any]:
+    """One hook answer for the applications of a workspace.
+
+    Each text is headed by the application it is about, because paths in it are
+    relative to that application.
+    """
+    merged: dict[str, Any] = {"decision": "allow", "projects": {}}
+    texts: dict[str, list[str]] = {"reason": [], "systemMessage": [], "additionalContext": []}
+    for project, result in results:
+        name = project.relative_to(folder).as_posix()
+        merged["projects"][name] = result
+        blocking = result.get("decision") in ("block", "deny")
+        if blocking:
+            merged["decision"] = result["decision"]
+        specific = result.get("hookSpecificOutput") or {}
+        found = {
+            "reason": result.get("reason") if blocking else None,
+            "systemMessage": result.get("systemMessage"),
+            "additionalContext": specific.get("additionalContext"),
+        }
+        for key, text in found.items():
+            if text:
+                texts[key].append(f"In {name}/:\n{text}")
+        if specific:
+            merged["hookSpecificOutput"] = {"hookEventName": specific["hookEventName"]}
+    for key in ("reason", "systemMessage"):
+        if texts[key]:
+            merged[key] = "\n\n".join(texts[key])
+    if texts["additionalContext"]:
+        merged["hookSpecificOutput"]["additionalContext"] = "\n\n".join(texts["additionalContext"])
+    return merged
 
 
 def shape_output(runtime: str, event: str, result: dict[str, Any]) -> dict[str, Any]:
@@ -413,49 +536,11 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Entry point for `context-guardian hook ...` (argv given) or this script."""
-    parser = build_parser(prog=f"{context_guard.CLI_COMMAND} hook" if argv is not None else None)
-    args, unknown = parser.parse_known_args(argv)
-
-    payload: dict[str, Any] = {}
-    event = args.event
-
-    # Read JSON from stdin if piped
-    if not sys.stdin.isatty():
-        try:
-            content = sys.stdin.read().strip()
-            if content:
-                payload = json.loads(content)
-                if not event:
-                    event = payload.get("event") or payload.get("hook_event_name")
-        except Exception:
-            pass
-
-    project = resolve_project(args.project, payload)
-
-    # Hooks installed for a user or by a plugin fire in every project, most of
-    # which never opted in. Without a profile there is nothing to guard: write
-    # nothing (no run records, no session files) and say nothing.
-    if not (project / context_guard.PROFILE_RELATIVE_PATH).is_file():
-        result = {"status": "not-onboarded", "project": str(project)}
-        print(json.dumps(shape_output(args.runtime, event or "", result), ensure_ascii=False, separators=(",", ":")))
-        return 0
-
-    if args.session_id:
-        payload["session_id"] = args.session_id
-    if args.run_id:
-        payload["run_id"] = args.run_id
-    if args.max_retries is not None:
-        payload["max_retries"] = args.max_retries
-
-    if not event:
-        event = "start"
-
+def _run_event(project: Path, runtime_name: str, event: str, payload: dict[str, Any]) -> dict[str, Any]:
     try:
-        result = handle_event(project, args.runtime, event, payload)
+        result = handle_event(project, runtime_name, event, payload)
     except Exception as exc:
-        runtime = args.runtime.lower()
+        runtime = runtime_name.lower()
         completion_event = event in COMPLETION_EVENTS
         retry_already_active = bool(payload.get("stop_hook_active"))
         if completion_event and retry_already_active:
@@ -489,7 +574,50 @@ def main(argv: list[str] | None = None) -> int:
                     f"({exc}). Continuing without it."
                 ),
             }
+    return result
 
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point for `context-guardian hook ...` (argv given) or this script."""
+    parser = build_parser(prog=f"{context_guard.CLI_COMMAND} hook" if argv is not None else None)
+    args, unknown = parser.parse_known_args(argv)
+
+    payload: dict[str, Any] = {}
+    event = args.event
+
+    # Read JSON from stdin if piped
+    if not sys.stdin.isatty():
+        try:
+            content = sys.stdin.read().strip()
+            if content:
+                payload = json.loads(content)
+                if not event:
+                    event = payload.get("event") or payload.get("hook_event_name")
+        except Exception:
+            pass
+
+    if args.session_id:
+        payload["session_id"] = args.session_id
+    folder, projects = resolve_targets(args.project, payload, event)
+
+    # Hooks installed for a user or by a plugin fire in every project, most of
+    # which never opted in. Without a profile there is nothing to guard: write
+    # nothing (no run records, no session files) and say nothing.
+    if not projects:
+        result = {"status": "not-onboarded", "project": str(folder)}
+        print(json.dumps(shape_output(args.runtime, event or "", result), ensure_ascii=False, separators=(",", ":")))
+        return 0
+
+    if args.run_id:
+        payload["run_id"] = args.run_id
+    if args.max_retries is not None:
+        payload["max_retries"] = args.max_retries
+
+    if not event:
+        event = "start"
+
+    results = [(project, _run_event(project, args.runtime, event, payload)) for project in projects]
+    result = results[0][1] if projects == [folder] else merge_results(folder, results)
     print(json.dumps(shape_output(args.runtime, event, result), ensure_ascii=False, separators=(",", ":")))
     return 0
 

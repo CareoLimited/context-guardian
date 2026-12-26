@@ -119,6 +119,24 @@ defined (using the lockfile's package manager), pytest only when a test suite ex
 only when configured. Anything it cannot infer (for example an Xcode scheme) is returned in
 `notes` for a human to add.
 
+Features are proposed from the folders that hold source code: subfolders of `src`, `lib`,
+`app`, `packages`, `internal`, `cmd` and similar containers and of the main folder of an
+Xcode application, and any other root folder with source (`components/` in an Expo
+project). Without such folders one `core` feature covers the languages found. `coverage`
+reports how many source files belong to a feature and lists up to ten that do not; tests,
+tooling and assets are not counted.
+
+A folder that holds several onboarded applications gets the hooks with:
+
+```text
+context-guardian bootstrap --workspace <parent-folder>
+```
+
+It searches three levels deep, writes `.claude/settings.json`, `.gemini/settings.json` and
+`.context-guardian-workspace.json`, and is repeated after an application is added.
+The home folder and the folders above it are refused: `~/.claude/settings.json` applies to every project.
+`doctor` checks a workspace too, and reports hooks that never started a task.
+
 Projects onboarded by an older version are migrated with:
 
 ```text

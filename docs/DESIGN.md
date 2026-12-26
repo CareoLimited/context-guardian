@@ -21,7 +21,8 @@ or human review, and a clean result is not proof that behaviour is safe.
   model, makes no network calls, and costs no model tokens. Only its short reports enter
   an agent's context.
 - **Bounded output.** The full map stays on disk; agents get capped query results.
-  A healthy, quiet turn adds nothing to the context.
+  A healthy, quiet turn adds nothing to the context; a turn that reaches a feature it did
+  not edit adds one short note.
 - **Agent-neutral.** One command (`context-guardian`) does the work. Agent integrations
   are thin: hooks where a runtime has them, an `AGENTS.md` block where it does not, and
   plain terminal use with no agent at all.
@@ -112,7 +113,8 @@ resolved first; a path that leaves the project through a symlink or `..` is refu
 
 **Known limits.** File paths and messages from the repository reach the agent's context
 in reports, so a hostile repository can still try to steer an agent with text. A
-package script's body (`npm test`) is defined by the repository; `safe` means
+package script's body (`npm test`) is defined by the repository. It is read for commands
+known to write, delete, deploy or push, but not the programs it starts; `safe` means
 "conventionally a check", not "proven harmless".
 
 ## Not implemented yet
@@ -159,3 +161,30 @@ package script's body (`npm test`) is defined by the repository; `safe` means
   and docs-only edits skip them.
 - When the command is missing, the agent tells the user and continues instead of
   installing it.
+
+### 2026-12-26 — Say what the check cannot see
+
+- Affected features are selected from the complete impact traversal; limits apply only to
+  printed lists. The changed features and the three nearest others are read in full, the
+  rest are named, because reading every note of a wide change selects nothing.
+- A feature that uses the changed code while nobody edited it is information, not an issue:
+  `finish` still answers `allow`, and hooks mention each pair of feature and changed file
+  once per session.
+  Blocking for it would hold up most turns. Claude Code takes it as `additionalContext` at
+  `Stop`; Gemini CLI gets it with the next prompt, because `deny` rejects the answer.
+- The effect of a deletion, move or removed function is judged with the map from before the
+  change. A local import left without a target is a warning.
+- Untracked files are compared by content. Git paths are relative to the application.
+- An edited profile or rule, and any deleted curated file, is a warning. An edited feature
+  note is only mentioned: updating it with the code is what we ask for.
+- Sessions started above the applications are covered by an explicit workspace file and the
+  same hook line, written by `bootstrap --workspace`. Hooks in a user's own settings were
+  rejected: they would run in every project, so the home folder and the folders above it are
+  refused as a workspace. `doctor` reports hooks that never ran.
+- Bootstrap proposes features from the folders and languages found and reports coverage.
+- A check whose name, script, `pre`/`post` script or nested script changes files, deploys or
+  pushes needs approval. A command that is only unknown keeps the verdict of its name;
+  otherwise every project check written as `node scripts/...` would need approval. A name
+  behind `yarn` or `pnpm` that is no script is judged as the program it starts.
+- Run records gained `untracked_hashes`, `context_files` and `impact_carryover`. Records
+  without them, profiles and maps of earlier versions stay valid.

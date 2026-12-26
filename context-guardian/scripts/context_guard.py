@@ -7,6 +7,7 @@ import argparse
 import ast
 import hashlib
 import fnmatch
+import glob
 import json
 import os
 import posixpath
@@ -27,6 +28,10 @@ SUPPORTED_SCHEMA_VERSION = 1
 APP_ID_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 REPORT_PATH_LIMIT = 100
 FEATURE_MATCH_LIMIT = 50
+# Of the features a change reaches without touching them, only the nearest few are
+# worth reading in full; the others are listed by name.
+NEAREST_FEATURE_LIMIT = 3
+IMPACT_REPORT_LIMIT = 30
 MAP_SCHEMA_VERSION = 1
 MAP_RELATIVE_PATH = Path(".app-context/generated/application-map-v1.json")
 MAP_QUERY_LIMIT = 100
@@ -46,6 +51,10 @@ CLI_COMMAND = "context-guardian"
 RUN_RETENTION_SECONDS = 14 * 24 * 3600
 RUN_RECORD_LIMIT = 500
 MAX_INDEXED_SOURCE_BYTES = 2_000_000
+# Untracked files are fingerprinted at the start of every turn. A file past these
+# limits is compared by size and modification time instead of by content.
+BASELINE_HASH_FILE_BYTES = 5_000_000
+BASELINE_HASH_TOTAL_BYTES = 100_000_000
 EXCLUDED_DIRECTORY_NAMES = {
     ".git",
     ".hg",
@@ -298,15 +307,26 @@ def load_profile(project: Path) -> dict[str, Any]:
 
 def git_output(project: Path, args: list[str]) -> list[str]:
     process = subprocess.run(
-        ["git", "-C", str(project), *args],
+        ["git", "-C", str(project), "-c", "core.quotePath=false", *args],
         check=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if process.returncode != 0:
         return []
     return [line.strip() for line in process.stdout.splitlines() if line.strip()]
+
+
+def _git_changed_paths(project: Path, *revisions: str) -> list[str]:
+    """Paths that differ, relative to `project`.
+
+    Git prints paths from the repository root unless told otherwise, which never
+    match a profile when the application lives in a subdirectory. Rename
+    detection is off because it reports only the new name of a moved file.
+    """
+    return git_output(project, ["diff", "--name-only", "--no-renames", "--relative", *revisions])
 
 
 def _protected_path(path: str | Path) -> bool:
@@ -349,7 +369,7 @@ def _is_task_relevant_path(path: str) -> bool:
     # rewritten file became a changed path, the changed path changed the
     # finding's fingerprint, and a quiet project produced a new finding every
     # twenty seconds forever. Hand-written context (profile.json, invariants,
-    # features) stays relevant -- editing an invariant is a real change.
+    # features) is not application code either; `changed_context_files` watches it.
     if normalized in (".app-context/findings.json", ".app-context/watcher.json"):
         return False
     if normalized.startswith(".app-context/runs/") or normalized.startswith(".app-context/generated/"):
@@ -363,6 +383,10 @@ def _is_task_relevant_path(path: str) -> bool:
 def _sha256_file(path: Path) -> str | None:
     if ".." in path.parts or _protected_path(path) or any(p.is_symlink() for p in (path, *path.parents)):
         return None
+    return _hash_file(path)
+
+
+def _hash_file(path: Path) -> str | None:
     if not path.is_file():
         return None
     hasher = hashlib.sha256()
@@ -382,10 +406,136 @@ def changed_files(project: Path, base: str | None) -> list[str]:
         # (`--output=<file>` writes a file).
         if base.startswith("-") or not re.match(r"^[\w./@^~{}:+-]+$", base):
             raise MapError(f"invalid --base revision: {base!r}")
-        paths.update(git_output(project, ["diff", "--name-only", f"{base}...HEAD"]))
-    paths.update(git_output(project, ["diff", "--name-only", "HEAD"]))
+        paths.update(_git_changed_paths(project, f"{base}...HEAD"))
+    paths.update(_git_changed_paths(project, "HEAD"))
     paths.update(git_output(project, ["ls-files", "--others", "--exclude-standard"]))
     return sorted(path for path in paths if _is_task_relevant_path(path))
+
+
+def _untracked_identity(project: Path, relative: str, recorded: str | None = None, *, by_stat: bool = False) -> str | None:
+    """What identifies the content of an untracked file; None when it is gone.
+
+    A recorded `stat:` identity is always compared with another `stat:` identity,
+    so a file that crosses the size limit between two calls still compares.
+    """
+    path = project / relative
+    try:
+        if path.is_symlink():
+            return f"link:{os.readlink(path)}"
+        if not path.is_file():
+            return None
+        if by_stat or (recorded or "").startswith("stat:"):
+            stat = path.stat()
+            return f"stat:{stat.st_size}:{stat.st_mtime_ns}"
+    except OSError:
+        return None
+    return _hash_file(path)
+
+
+def _untracked_identities(project: Path, paths: list[str]) -> dict[str, str | None]:
+    identities: dict[str, str | None] = {}
+    budget = BASELINE_HASH_TOTAL_BYTES
+    for relative in paths:
+        try:
+            size = (project / relative).lstat().st_size
+        except OSError:
+            size = 0
+        by_stat = size > BASELINE_HASH_FILE_BYTES or size > budget
+        if not by_stat:
+            budget -= size
+        identities[relative] = _untracked_identity(project, relative, by_stat=by_stat)
+    return identities
+
+
+def _is_curated_context_path(path: str, profile: dict[str, Any] | None) -> bool:
+    """The profile, a rule, or a feature note: hand-written, never generated."""
+    parts = PurePosixPath(path.replace("\\", "/")).parts
+    if not parts or parts[-1].startswith("."):
+        return False
+    if parts == (".app-context", "profile.json"):
+        return True
+    if len(parts) > 2 and parts[0] == ".app-context" and parts[1] in ("invariants", "features"):
+        return True
+    return path in _profile_context_paths(profile)
+
+
+def _context_change(path: str, exists: bool, profile: dict[str, Any] | None) -> dict[str, str]:
+    """A curated file that differs: which file, what happened, and what it is."""
+    rules = set(profile.get("global_invariants", [])) if profile else set()
+    for feature in (profile or {}).get("features", []):
+        rules.update(feature.get("invariants", []))
+    kind = "profile" if path == PROFILE_RELATIVE_PATH.as_posix() else (
+        "rule" if path in rules or path.startswith(".app-context/invariants/") else "note"
+    )
+    return {"path": path, "change": "changed" if exists else "deleted", "kind": kind}
+
+
+def _loaded_profile(project: Path) -> dict[str, Any] | None:
+    try:
+        return load_profile(project)
+    except ProfileError:
+        return None
+
+
+def _profile_context_paths(profile: dict[str, Any] | None) -> set[str]:
+    """Rules wherever the profile keeps them, and notes below `.app-context/`."""
+    if not profile:
+        return set()
+    features = profile.get("features", [])
+    rules = set(profile.get("global_invariants", []))
+    notes: set[str] = set()
+    for feature in features:
+        rules.update(feature.get("invariants", []))
+        notes.update(feature.get("references", []))
+    selected = rules | {note for note in notes if note.startswith(".app-context/")}
+    generated = (".app-context/runs/", ".app-context/generated/")
+    return {
+        path for path in (posixpath.normpath(item.replace("\\", "/")) for item in selected)
+        if not path.startswith(("../", "/", *generated))
+    }
+
+
+def _curated_context_snapshot(project: Path) -> dict[str, str]:
+    """Content of the hand-written context, whether or not git tracks it."""
+    profile = _loaded_profile(project)
+    paths = {PROFILE_RELATIVE_PATH.as_posix(), *_profile_context_paths(profile)}
+    for folder in ("invariants", "features"):
+        for root, directories, names in os.walk(project / ".app-context" / folder):
+            directories.sort()
+            paths.update((Path(root) / name).relative_to(project).as_posix() for name in names)
+    snapshot: dict[str, str] = {}
+    for path in sorted(paths):
+        if not _is_curated_context_path(path, profile) or (project / path).is_symlink():
+            continue
+        digest = _hash_file(project / path)
+        if digest:
+            snapshot[path] = digest
+    return snapshot
+
+
+def changed_context_files(project: Path, baseline: dict[str, Any]) -> list[dict[str, str]]:
+    """Curated files changed or deleted since the baseline. New files are not reported."""
+    recorded = baseline.get("context_files")
+    if not isinstance(recorded, dict):
+        return []  # a run record from an older version
+    profile = _loaded_profile(project)
+    current = {path: _hash_file(project / path) for path in sorted(recorded)}
+    return [
+        _context_change(path, digest is not None, profile)
+        for path, digest in current.items() if digest != recorded[path]
+    ]
+
+
+def uncommitted_context_files(project: Path, base: str | None = None) -> list[dict[str, str]]:
+    """The same question answered from git, for commands without a baseline."""
+    profile = _loaded_profile(project)
+    paths = set(_git_changed_paths(project, "HEAD"))
+    if base:
+        paths.update(_git_changed_paths(project, f"{base}...HEAD"))
+    return [
+        _context_change(path, (project / path).is_file(), profile)
+        for path in sorted(paths) if _is_curated_context_path(path, profile)
+    ]
 
 
 def _git_file_inventory(project: Path) -> list[str] | None:
@@ -1581,15 +1731,22 @@ def _impact_transitions(
     ]
 
 
-def impact_application_map(
+def traverse_impact(
     data: dict[str, Any],
+    seeds: set[str],
     *,
-    paths: list[str],
-    symbols: list[str],
     depth: int,
     direction: str,
     edge_kinds: list[str] | None,
+    limit: int | None = None,
 ) -> dict[str, Any]:
+    """Breadth-first impact of `seeds`, with every result.
+
+    Callers that decide something (which features a change reaches) use this
+    directly; output limits belong to whoever prints a list. `limit` bounds the
+    nodes reached, not the seeds: a change with thousands of symbols of its own
+    must not use up the room for the code that depends on it.
+    """
     if depth < 0 or depth > MAX_IMPACT_DEPTH:
         raise MapError(f"impact depth must be between 0 and {MAX_IMPACT_DEPTH}")
     if direction not in {"dependents", "dependencies", "both"}:
@@ -1599,7 +1756,6 @@ def impact_application_map(
         raise MapError("impact edge kinds must be non-empty strings")
 
     node_by_id = {node["id"]: node for node in data["nodes"]}
-    seeds = matching_node_ids(data, paths=paths, symbols=symbols)
     adjacency: dict[str, list[tuple[str, int, str]]] = {}
     for edge_index, edge in enumerate(data["edges"]):
         if edge.get("kind") not in selected_kinds:
@@ -1631,7 +1787,7 @@ def impact_application_map(
                 "relation": relation,
             }
             if target not in hops:
-                if len(hops) >= IMPACT_TRAVERSAL_LIMIT:
+                if limit is not None and len(hops) - len(seeds) >= limit:
                     traversal_truncated = True
                     continue
                 hops[target] = target_hop
@@ -1643,7 +1799,39 @@ def impact_application_map(
                     reasons[target].append(reason)
                 used_edge_indexes.add(edge_index)
 
-    ordered_ids = sorted(hops, key=lambda node_id: (hops[node_id], node_id))
+    return {
+        "nodes": node_by_id,
+        "hops": hops,
+        "reasons": reasons,
+        "edge_indexes": used_edge_indexes,
+        "kinds": selected_kinds,
+        "truncated": traversal_truncated,
+    }
+
+
+def impact_application_map(
+    data: dict[str, Any],
+    *,
+    paths: list[str],
+    symbols: list[str],
+    depth: int,
+    direction: str,
+    edge_kinds: list[str] | None,
+) -> dict[str, Any]:
+    seeds = matching_node_ids(data, paths=paths, symbols=symbols)
+    traversal = traverse_impact(
+        data, seeds, depth=depth, direction=direction, edge_kinds=edge_kinds,
+        limit=IMPACT_TRAVERSAL_LIMIT,
+    )
+    node_by_id, hops, reasons = traversal["nodes"], traversal["hops"], traversal["reasons"]
+    selected_kinds, traversal_truncated = traversal["kinds"], traversal["truncated"]
+    # Symbols defined in the queried files come last, so they never push the code
+    # that depends on them out of the bounded list.
+    own_symbols = {
+        node_id for node_id in matching_node_ids(data, paths=paths, symbols=[])
+        if node_by_id[node_id].get("kind") == "symbol"
+    } - matching_node_ids(data, paths=[], symbols=symbols)
+    ordered_ids = sorted(hops, key=lambda node_id: (node_id in own_symbols, hops[node_id], node_id))
     impacted_nodes = [
         {
             **node_by_id[node_id],
@@ -1653,7 +1841,7 @@ def impact_application_map(
         }
         for node_id in ordered_ids
     ]
-    used_edges = [data["edges"][index] for index in sorted(used_edge_indexes)]
+    used_edges = [data["edges"][index] for index in sorted(traversal["edge_indexes"])]
     normalized_paths = sorted({path.replace("\\", "/") for path in paths})
     return {
         "status": "ok",
@@ -1747,7 +1935,8 @@ REQUIRES_APPROVAL_PATTERNS = [
 # A segment is now safe only when its executable is a recognised verification
 # tool, or a package-manager script whose *name* is a verification name. The
 # body of such a script is repository-defined; "safe" means "conventionally a
-# check", not "proven harmless".
+# check", not "proven harmless": a script that says otherwise in its name, or in
+# its package.json text when the project is known, needs approval.
 TEST_REASON = "Automated unit/integration test runner"
 TYPECHECK_REASON = "Static typechecking verification"
 LINT_REASON = "Static code linter / formatter audit"
@@ -1787,8 +1976,63 @@ VERIFICATION_SCRIPT_PARTS = {
     "test", "tests", "lint", "typecheck", "type-check", "types", "check", "verify",
     "validate",
 }
+# A check whose name also says it changes something is not a check: `lint:fix`,
+# `test-and-deploy`, `verify:publish`, Gradle's `lintFix`.
+MUTATING_WORDS = {
+    "fix", "fixes", "autofix", "write", "rewrite", "deploy", "deployment", "release", "publish", "submit",
+    "upload", "push", "ship", "promote", "rollout", "migrate",
+}
+# These also name things that are only checked (`test:update-check`), so they count
+# only as a subcommand of their own inside a script: `prisma generate`.
+MUTATING_SUBCOMMANDS = {
+    "update", "upgrade", "format", "generate", "codegen", "sync", "commit", "tag", "bump", "seed", "reset",
+    "clean", "delete", "remove", "drop", "destroy", "purge", "install", "prebuild",
+}
+# Programs whose purpose is to change files, stores or servers.
+MUTATING_PROGRAMS = {
+    "rm", "rmdir", "mv", "cp", "dd", "tee", "truncate", "rimraf", "del-cli", "shx", "eas", "fastlane", "vercel",
+    "netlify", "firebase", "wrangler", "flyctl", "fly", "heroku", "gh", "aws", "gcloud", "az", "ssh", "scp",
+    "rsync", "np", "semantic-release", "release-it", "changeset", "lerna", "gh-pages", "surge",
+    "standard-version", "eas-cli", "firebase-tools", "netlify-cli", "@changesets/cli", "unlink", "ln", "chmod",
+    "chown", "sudo", "dropdb", "cpy", "cpx", "copyfiles", "del", "erase", "rd", "move", "copy", "xcopy", "robocopy",
+}
+MUTATING_ARGUMENTS = (
+    "--fix", "--fix-only", "--unsafe-fixes", "--write", "--autofix", "--autocorrect", "--in-place",
+    "--apply", "--apply-unsafe", "--update", "--update-snapshots", "--updateSnapshot", "-u",
+)
+# Programs whose `-u` is not "update snapshots": `mocha -u bdd`, `sort -u`.
+OTHER_MEANING_OF_U = {"mocha", "sort", "diff", "python", "python3"}
+MUTATING_REASON = "Script that by its name or content changes files, publishes or deploys"
+SCRIPT_RUNNERS = {"npm-run-all", "npm-run-all2", "run-s", "run-p"}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+SHELL_WORDS = {
+    "{", "}", "(", ")", "!", "if", "then", "elif", "else", "fi", "while", "until", "do", "done", "esac",
+}
+# Programs that only start another one, with their options that take a value.
+WRAPPERS: dict[str, tuple[str, ...]] = {
+    "npx": ("--workspace", "-w"), "bunx": (), "pnpx": (), "cross-env": (), "cross-env-shell": (),
+    "dotenv": ("-e", "-v", "-p"), "env-cmd": ("-f", "-e", "-r"), "env": ("-u", "--unset", "-C", "--chdir"),
+    "time": (), "nice": ("-n",), "nohup": (), "timeout": ("-s", "--signal", "-k", "--kill-after"),
+    "exec": (), "command": (), "caffeinate": ("-t", "-w"),
+}
+# Test runners that are not auto-runnable by themselves, but whose arguments are
+# only test and configuration names: `detox test -c ios.release`.
+TEST_SUBCOMMANDS = {("detox", "test"), ("playwright", "test"), ("cypress", "run")}
 VERIFICATION_TASK_NAME = re.compile(r"^(test|lint|check|detekt)\w*$", re.IGNORECASE)
-ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=\S*$")
+# Gradle checks of the release build variant; `checkAndRelease` is not one.
+GRADLE_RELEASE_CHECK = re.compile(r"^(test\w*ReleaseUnitTest|lint(Vital)?Release)$")
+# Matched against parsed tokens, so a quoted value may hold spaces: `NODE_OPTIONS='--a --b' jest`.
+ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _has_mutating_word(text: str) -> bool:
+    spaced = re.sub(r"[^a-z0-9]+", " ", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text).lower())
+    spaced = re.sub(r"\bpush (notifications?|tokens?|messages?)\b", " ", spaced)  # a feature, not `git push`
+    # What is checked, not what is done: `check-release-notes.js`.
+    spaced = re.sub(
+        r"\b(check|verify|validate|lint|test) (release|ship|deploy) (notes?|dates?|versions?|config)\b", " ", spaced
+    )
+    return any(word in MUTATING_WORDS for word in spaced.split())
 
 
 def _segment_tokens(segment: str) -> list[str] | None:
@@ -1830,6 +2074,273 @@ PACKAGE_MANAGER_BUILTINS = {
 }
 
 
+def _package_script_call(segment: str) -> tuple[str, list[str]] | None:
+    """(script name, its extra arguments) when a segment runs a package.json script."""
+    tokens = _segment_tokens(segment)
+    if not tokens:
+        return None
+    manager = Path(tokens[0]).name.lower()
+    if manager not in PACKAGE_MANAGERS:
+        return None
+    name = _package_script_name(manager, tokens[1:])
+    if not name:
+        return None
+    used = 1 if manager == "npm" and name == "test" and tokens[1] not in ("run", "run-script") else (
+        2 if tokens[1] in ("run", "run-script") else 1)
+    return name, [argument for argument in tokens[1 + used:] if argument != "--"]
+
+
+MUTATING_VERDICT = {"tier": "requires-approval", "reasons": [MUTATING_REASON]}
+
+
+def _script_verdict(name: str, args: list[str], scripts: dict[str, str], seen: set[str]) -> dict[str, Any] | None:
+    """What a package script does beyond checking, or None when nothing was found.
+
+    A script named like a check is only "conventionally a check". This reads the
+    script, the `pre`/`post` scripts that run with it and the scripts it calls,
+    and reports whether any of them needs approval. A command that is merely
+    unknown (`node scripts/check-links.js`) does not count against the name.
+
+    `seen` is shared by the whole search: every script is read once, and what is
+    found in it reaches the first caller, so calling it again adds nothing.
+    """
+    if _has_mutating_word(name) or _has_option(args, *MUTATING_ARGUMENTS):
+        return MUTATING_VERDICT
+    parts = [part for part in (f"pre{name}", name, f"post{name}") if part in scripts]
+    # A name that is not read here, such as a script of another package, is not marked as read.
+    if name in seen or not parts:
+        return None
+    seen.add(name)
+    for part in parts:
+        reasons = _shell_text_reasons(scripts[part], scripts, seen)
+        if reasons:
+            return {
+                "tier": "requires-approval",
+                "reasons": list(dict.fromkeys(
+                    reason if ", in script `" in reason else f"{reason}, in script `{part}`" for reason in reasons
+                )),
+            }
+    return None
+
+
+def _package_call_verdict(segment: str, scripts: dict[str, str]) -> dict[str, Any] | None:
+    call = _package_script_call(segment)
+    try:
+        return _script_verdict(call[0], call[1], scripts, set()) if call else None
+    except RecursionError:
+        return {"tier": "requires-approval", "reasons": ["Package scripts nested too deeply to read"]}
+
+
+def _shell_text_reasons(text: str, scripts: dict[str, str], seen: set[str]) -> list[str]:
+    """Reasons for approval in shell text: a script's body, or `sh -c` text."""
+    # Silencing output changes nothing: `tsc --noEmit > /dev/null 2>&1`.
+    segments, balanced = _scan_shell(re.sub(r"\d?>\s*/dev/null|\d>&\d", " ", text))
+    reasons = [] if balanced else ["Unclosed quote"]
+    for segment in segments:
+        verdict = _pattern_verdict(segment) or _program_verdict(_segment_tokens(segment) or [], scripts, seen)
+        reasons.extend(verdict["reasons"] if verdict else [])
+    return reasons
+
+
+def _skip_options(args: list[str], with_value: tuple[str, ...] = ()) -> list[str]:
+    index = 0
+    while index < len(args) and args[index].startswith("-"):
+        index += 2 if args[index] in with_value else 1
+    return args[index:]
+
+
+def _started_program(tokens: list[str]) -> list[str]:
+    """Drop shell grouping, keywords, assignments and wrappers in front of a program."""
+    tokens = list(tokens)
+    if tokens and tokens[-1].count(")") > tokens[-1].count("("):
+        tokens[-1] = tokens[-1].rstrip(")")
+    while tokens:
+        head = tokens[0]
+        name = _program_name(head)
+        if head in SHELL_WORDS or head.endswith("()") or not head or ENV_ASSIGNMENT.match(head):
+            tokens = tokens[1:]
+        elif head.startswith("("):
+            tokens[0] = head.lstrip("(")
+        elif name in WRAPPERS:
+            tokens = _skip_options(tokens[1:], WRAPPERS[name])
+            if name == "timeout":
+                tokens = tokens[1:]
+        else:
+            break
+    return tokens
+
+
+def _program_name(token: str) -> str:
+    """`node_modules/.bin/rimraf`, `rimraf@5` -> `rimraf`."""
+    name = Path(token).name.lower()
+    return name.split("@", 1)[0] or name
+
+
+def _program_verdict(tokens: list[str], scripts: dict[str, str], seen: set[str]) -> dict[str, Any] | None:
+    """Whether a command inside a package script is known to change something."""
+    tokens = _started_program(tokens)
+    if not tokens:
+        return None
+    program, args = _program_name(tokens[0]), tokens[1:]
+    texts: list[str] = []
+    if re.search(r"\s", tokens[0]):  # `cross-env-shell "a && b"`, `npx -c "a b"`
+        texts = [tokens[0]]
+    elif program in SHELLS:
+        flag = next((index for index, arg in enumerate(args) if re.fullmatch(r"-[a-z]*c[a-z]*", arg)), None)
+        texts = _skip_options(args[flag:])[:1] if flag is not None else []
+    elif program == "concurrently":
+        texts = [f"run-s {shlex.quote(arg[4:])}" if arg.startswith("npm:") else arg
+                 for arg in args if not arg.startswith("-")]
+    if texts:
+        reasons = [reason for text in texts for reason in _shell_text_reasons(text, scripts, seen)]
+        return {"tier": "requires-approval", "reasons": reasons} if reasons else None
+
+    command = shlex.join(tokens)
+    reason = _disallowed_token_reason(command) or _unsafe_option_reason(command)
+    if reason:
+        return {"tier": "requires-approval", "reasons": [reason]}
+    if program in PACKAGE_MANAGERS:
+        return _package_manager_verdict(program, args, scripts, seen)
+    if program in SCRIPT_RUNNERS:
+        for pattern in (arg for arg in args if not arg.startswith("-")):
+            wanted, *script_args = pattern.replace("**", "*").split() or [""]
+            for name in [name for name in scripts if fnmatch.fnmatchcase(name, wanted)] or [wanted]:
+                nested = _script_verdict(name, script_args, scripts, seen)
+                if nested:
+                    return nested
+        return MUTATING_VERDICT if _has_option(args, *MUTATING_ARGUMENTS) else None
+    if program == "find":
+        for index, arg in enumerate(args):
+            if arg == "-delete" or arg.startswith("-fprint"):
+                return MUTATING_VERDICT
+            if arg in ("-exec", "-execdir", "-ok", "-okdir"):
+                nested = _program_verdict(args[index + 1:], scripts, seen)
+                if nested:
+                    return nested
+        return None
+    if program == "git":
+        return None if _git_only_reads(args) else MUTATING_VERDICT
+    mutating = [name for name in MUTATING_ARGUMENTS if name != "-u" or program not in OTHER_MEANING_OF_U]
+    if (
+        _has_option(args, *mutating) or program in MUTATING_PROGRAMS or re.sub(r"(?<=.)@[^/]*$", "", tokens[0]) in MUTATING_PROGRAMS
+        or _rewrites_files(program, args) or tokens[0].startswith("$")
+    ):
+        return MUTATING_VERDICT
+    if (program, args[0] if args else "") in TEST_SUBCOMMANDS or _safe_verification_reason(command):
+        return None  # a recognised checker; words in its arguments are test names
+    if args[:1] == ["format"] and program in ("dart", "flutter", "biome"):
+        return None  # without its writing form, which is handled above, it only compares
+    words = [token for token in tokens if infer_role(token) != "test"]  # names of test files say nothing
+    if set(words) & MUTATING_SUBCOMMANDS or any(_has_mutating_word(word) for word in words):
+        return MUTATING_VERDICT
+    return None
+
+
+MANAGER_OPTIONS_WITH_VALUE = (
+    "--filter", "-F", "--cwd", "--prefix", "-C", "--dir", "--workspace", "--registry", "--loglevel",
+)
+# With these a script comes from another package.json than the one at hand.
+MANAGER_OPTIONS_ELSEWHERE = (
+    "--filter", "-F", "--cwd", "--prefix", "-C", "--dir", "--workspace", "--workspaces", "-ws", "-r", "--recursive",
+)
+MANAGER_SUBCOMMANDS_THAT_WRITE = {
+    "i", "add", "rm", "un", "uninstall", "up", "link", "unlink", "version", "set", "import", "patch", "dedupe",
+    "prune", "init", "create",
+}
+
+
+def _package_manager_verdict(
+    manager: str, args: list[str], scripts: dict[str, str], seen: set[str]
+) -> dict[str, Any] | None:
+    """`yarn x` runs the script `x`, or else the program `x`, as `npx x` does."""
+    with_value = MANAGER_OPTIONS_WITH_VALUE + (("-w",) if manager == "npm" else ())
+    rest = _skip_options(args, with_value)
+    if rest and rest[0] in ("run", "run-script"):
+        rest = _skip_options(rest[1:], with_value)
+        name = rest[0] if rest else ""
+    elif not rest:
+        return None
+    elif rest[0] == "workspace" and manager == "yarn":
+        return _package_manager_verdict(manager, rest[2:], {}, seen)
+    elif rest[0] in ("exec", "dlx", "x", "node"):
+        program = rest if rest[0] == "node" else _skip_options(rest[1:], with_value)
+        return _program_verdict(program, scripts, seen)
+    elif manager == "npm" and rest[0] in ("test", "t", "tst", "start", "stop", "restart"):
+        name = "test" if rest[0].startswith("t") else rest[0]
+    elif manager == "npm" or rest[0] in PACKAGE_MANAGER_BUILTINS or (manager == "bun" and rest[0] == "test"):
+        # A subcommand of the manager itself, such as `npm audit` or `yarn workspaces foreach`.
+        known = MUTATING_PROGRAMS | MUTATING_SUBCOMMANDS
+        if (
+            rest[0] in MANAGER_SUBCOMMANDS_THAT_WRITE or _has_option(rest, *MUTATING_ARGUMENTS)
+            or any(_program_name(token) in known or _has_mutating_word(token) for token in rest
+                   if infer_role(token) != "test")
+        ):
+            return MUTATING_VERDICT
+        return None
+    else:
+        name = rest[0]
+    if _has_option(args[:len(args) - len(rest)], *MANAGER_OPTIONS_ELSEWHERE):
+        scripts = {}
+    if any(part in scripts for part in (name, f"pre{name}", f"post{name}")):
+        return _script_verdict(name, rest[1:], scripts, seen)
+    if _has_mutating_word(name) or _has_option(rest[1:], *MUTATING_ARGUMENTS):
+        return MUTATING_VERDICT
+    return _program_verdict(rest, scripts, seen)
+
+
+GIT_READING_VERBS = {
+    "status", "diff", "log", "show", "grep", "blame", "ls-files", "ls-tree", "rev-parse", "rev-list", "describe",
+    "cat-file", "merge-base", "name-rev", "check-ignore", "check-attr", "for-each-ref", "show-ref", "shortlog",
+    "diff-tree", "diff-index", "diff-files", "version", "help", "var", "ls-remote",
+}
+GIT_READING_FORMS = {
+    "config": ("--get", "--get-all", "--get-regexp", "--list", "-l", "get", "list"),
+    "branch": ("--show-current", "--list", "-l"),
+    "tag": ("--list", "-l"),
+    "remote": ("-v", "get-url", "show"),
+    "stash": ("list", "show"),
+    "worktree": ("list",),
+    "submodule": ("status",),
+}
+
+
+def _git_verb(args: list[str]) -> tuple[str, list[str]]:
+    rest = _skip_options(args, GIT_OPTIONS_WITH_VALUE)
+    return (rest[0], rest[1:]) if rest else ("", [])
+
+
+def _git_only_reads(args: list[str]) -> bool:
+    verb, rest = _git_verb(args)
+    if _has_option(rest, "--output"):
+        return False
+    return not verb or verb in GIT_READING_VERBS or (bool(rest) and rest[0] in GIT_READING_FORMS.get(verb, ()))
+
+
+def _rewrites_files(program: str, args: list[str]) -> bool:
+    """Editors and formatters that change files in place, by default or by option."""
+    if program in ("sed", "gsed"):
+        return any(re.match(r"-[nErsuz]*[iI]", arg) for arg in args)
+    if program in ("perl", "ruby"):
+        return any(re.match(r"-[nplaw0-9]*i", arg) for arg in args)
+    if program in ("gofmt", "gofumpt", "goimports", "shfmt"):
+        return _has_option(args, "-w")
+    if program in ("clang-format", "autopep8", "yapf"):
+        return _has_option(args, "-i")
+    if program == "rubocop":
+        return _has_option(args, "-a", "-A", "-x", "--autocorrect-all", "--auto-correct", "--auto-correct-all")
+    if program == "black":
+        return not _has_option(args, "--check", "--diff", "--version")
+    if program == "isort":
+        return not _has_option(args, "--check", "--check-only", "-c", "--diff", "--version")
+    if program == "swiftformat":
+        return not _has_option(args, "--lint", "--dryrun", "--version")
+    if args[:1] == ["fmt"] and program in ("cargo", "go", "terraform", "deno"):
+        return not _has_option(args, "--check", "-check", "-n")
+    if args[:1] == ["format"] and program in ("dart", "flutter"):
+        return "none" not in args and "--output=none" not in args
+    return False
+
+
 def _safe_verification_reason(segment: str) -> str | None:
     tokens = _segment_tokens(segment)
     if not tokens:
@@ -1853,7 +2364,9 @@ def _safe_verification_reason(segment: str) -> str | None:
     if executable in PACKAGE_MANAGERS:
         if executable == "bun" and args[:1] == ["test"]:
             return TEST_REASON
-        name = _package_script_name(executable, args)
+        name, script_args = _package_script_call(segment) or (None, [])
+        if name and (_has_mutating_word(name) or _has_option(script_args, *MUTATING_ARGUMENTS)):
+            return None
         if name and (
             VERIFICATION_SCRIPT_NAME.match(name)
             or any(part.lower() in VERIFICATION_SCRIPT_PARTS for part in name.split(":")[1:])
@@ -1870,12 +2383,19 @@ def _safe_verification_reason(segment: str) -> str | None:
         return TEST_REASON
     if executable in ("gradlew", "gradle"):
         tasks = [arg for arg in args if not arg.startswith("-")]
-        if tasks and all(VERIFICATION_TASK_NAME.match(task.split(":")[-1]) for task in tasks):
+        names = [task.split(":")[-1] for task in tasks]
+        if names and all(
+            VERIFICATION_TASK_NAME.match(name)
+            and not _has_mutating_word(name.replace("Release", "") if GRADLE_RELEASE_CHECK.match(name) else name)
+            for name in names
+        ):
             return TEST_REASON
         return None
     if executable == "make":
         targets = [arg for arg in args if not arg.startswith("-")]
-        if targets and all(VERIFICATION_SCRIPT_NAME.match(target) for target in targets):
+        if targets and all(
+            VERIFICATION_SCRIPT_NAME.match(target) and not _has_mutating_word(target) for target in targets
+        ):
             return PACKAGE_SCRIPT_REASON
         return None
     if executable == "xcodebuild" and "test" in args and not {"archive", "-exportArchive"} & set(args):
@@ -1912,6 +2432,10 @@ def _unsafe_option_reason(segment: str) -> str | None:
     writes = "Option that rewrites project files"
     if executable == "eslint" and _has_option(args, "--fix"):
         return writes
+    if executable in ("jest", "vitest", "pytest") and _has_option(
+        args, "--updateSnapshot", "--update", "--snapshot-update", *(() if executable == "pytest" else ("-u",))
+    ):
+        return writes
     if executable == "ruff" and (
         _has_option(args, "--fix", "--unsafe-fixes")
         or (args[:1] == ["format"] and not _has_option(args, "--check", "--diff"))
@@ -1934,7 +2458,7 @@ def _unsafe_option_reason(segment: str) -> str | None:
     return None
 
 
-GIT_OPTIONS_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
+GIT_OPTIONS_WITH_VALUE = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env")
 
 
 def _disallowed_token_reason(segment: str) -> str | None:
@@ -1946,10 +2470,7 @@ def _disallowed_token_reason(segment: str) -> str | None:
     executable = Path(tokens[0]).name.lower()
     args = tokens[1:]
     if executable == "git":
-        index = 0
-        while index < len(args) and args[index].startswith("-"):
-            index += 2 if args[index] in GIT_OPTIONS_WITH_VALUE else 1
-        verb = args[index] if index < len(args) else ""
+        verb, _ = _git_verb(args)
         if verb == "push" or (verb == "commit" and _has_option(args, "--amend")):
             return "Remote repository mutation"
     if executable in ("npm", "yarn", "pnpm", "bun", "cargo", "gem", "pip", "pip3", "twine", "poetry", "uv"):
@@ -1984,7 +2505,8 @@ SHELL_ESCAPE_PATTERNS = [
 TIER_ORDER = {"safe": 0, "requires-approval": 1, "disallowed": 2}
 
 
-def _classify_segment(segment: str) -> dict[str, Any]:
+def _pattern_verdict(segment: str) -> dict[str, Any] | None:
+    """Known-dangerous or uninterpretable content; None when nothing matched."""
     reasons: list[str] = []
     for pattern, reason in DISALLOWED_COMMAND_PATTERNS:
         if pattern.search(segment):
@@ -2004,13 +2526,25 @@ def _classify_segment(segment: str) -> dict[str, Any]:
     option_reason = _unsafe_option_reason(segment)
     if option_reason:
         reasons.append(option_reason)
-    if reasons:
-        return {"tier": "requires-approval", "reasons": reasons}
+    return {"tier": "requires-approval", "reasons": reasons} if reasons else None
+
+
+def _classify_segment(segment: str, scripts: dict[str, str] | None = None) -> dict[str, Any]:
+    verdict = _pattern_verdict(segment)
+    if verdict:
+        return verdict
 
     safe_reason = _safe_verification_reason(segment)
+    if safe_reason and scripts:
+        verdict = _package_call_verdict(segment, scripts)
+        if verdict:
+            return verdict
     if safe_reason:
         return {"tier": "safe", "reasons": [safe_reason]}
 
+    call = _package_script_call(segment)
+    if call and (_has_mutating_word(call[0]) or _has_option(call[1], *MUTATING_ARGUMENTS)):
+        return MUTATING_VERDICT
     return {
         "tier": "requires-approval",
         "reasons": ["Unrecognized command pattern; conservative approval required"],
@@ -2121,7 +2655,7 @@ def set_command_trust(project: Path, command: str, trusted: bool) -> dict[str, A
     command = command.strip()
     if not command:
         raise ProfileError("empty command")
-    if trusted and _inspect_command_safety(command)["tier"] == "disallowed":
+    if trusted and _inspect_command_safety(command, project)["tier"] == "disallowed":
         raise ProfileError(f"a disallowed command cannot be trusted: {command}")
     store = _load_trust_store()
     key = _trust_key(project)
@@ -2139,9 +2673,12 @@ def set_command_trust(project: Path, command: str, trusted: bool) -> dict[str, A
 
 
 def inspect_command_safety(
-    command: str, trusted: set[str] | None = None, requested: set[str] | None = None
+    command: str,
+    trusted: set[str] | None = None,
+    requested: set[str] | None = None,
+    project: Path | None = None,
 ) -> dict[str, Any]:
-    result = _inspect_command_safety(command)
+    result = _inspect_command_safety(command, project)
     # A person can vouch for a project-specific check (`node scripts/audit.cjs`)
     # that no generic rule can recognise, on their own machine. Nobody can
     # vouch for a command that matches a disallowed pattern.
@@ -2159,11 +2696,15 @@ def inspect_command_safety(
 
 
 def command_safety(command: str, profile: dict[str, Any] | None, project: Path | None) -> dict[str, Any]:
-    return inspect_command_safety(command, trusted_commands(profile, project), requested_trusted_commands(profile))
+    return inspect_command_safety(
+        command, trusted_commands(profile, project), requested_trusted_commands(profile), project
+    )
 
 
-def _inspect_command_safety(command: str) -> dict[str, Any]:
+def _inspect_command_safety(command: str, project: Path | None = None) -> dict[str, Any]:
+    """Classify a command; with a project, package scripts are read as well."""
     trimmed = command.strip()
+    scripts = package_scripts(project) if project is not None else None
     segments, balanced = _scan_shell(trimmed)
     if not segments:
         return {
@@ -2182,7 +2723,7 @@ def _inspect_command_safety(command: str) -> dict[str, Any]:
             "segments": [{"command": trimmed, "tier": "requires-approval", "reasons": ["Unclosed quote"]}],
         }
 
-    verdicts = [(segment, _classify_segment(segment)) for segment in segments]
+    verdicts = [(segment, _classify_segment(segment, scripts)) for segment in segments]
     worst = max(verdicts, key=lambda item: TIER_ORDER[item[1]["tier"]])[1]["tier"]
 
     reasons: list[str] = []
@@ -2659,6 +3200,85 @@ def _hook_specs() -> list[dict[str, Any]]:
     ]
 
 
+# A folder that holds several onboarded applications, for example the iOS and the
+# Android repository of one product. An agent session opened there never reads the
+# hooks of the applications below it, so the folder gets the same hooks and a list
+# of the applications they cover.
+WORKSPACE_RELATIVE_PATH = Path(".context-guardian-workspace.json")
+WORKSPACE_SEARCH_DEPTH = 3
+WORKSPACE_PROJECT_LIMIT = 20
+
+
+def workspace_projects(workspace: Path) -> list[Path]:
+    """The application folders a workspace file lists; [] without one."""
+    try:
+        data = json.loads((workspace / WORKSPACE_RELATIVE_PATH).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    entries = data.get("projects") if isinstance(data, dict) else None
+    projects: list[Path] = []
+    root = workspace.resolve()
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, str):
+            continue
+        project = (root / entry).resolve()
+        # The list is a file anyone can edit; it never leads outside its folder.
+        if root in project.parents and project not in projects:
+            projects.append(project)
+    return projects[:WORKSPACE_PROJECT_LIMIT]
+
+
+def _find_onboarded_projects(folder: Path, depth: int = WORKSPACE_SEARCH_DEPTH) -> list[Path]:
+    found: list[Path] = []
+    try:
+        children = sorted(child for child in folder.iterdir() if child.is_dir() and not child.is_symlink())
+    except OSError:
+        return found
+    for child in children:
+        if child.name.startswith(".") or child.name in EXCLUDED_DIRECTORY_NAMES:
+            continue
+        if (child / PROFILE_RELATIVE_PATH).is_file():
+            found.append(child)
+        elif depth > 1:
+            found.extend(_find_onboarded_projects(child, depth - 1))
+    return found
+
+
+def _is_home_or_above(folder: Path) -> bool:
+    if folder == Path(folder.anchor):
+        return True
+    try:
+        home = Path.home().resolve()
+        return any(folder == path or folder.samefile(path) for path in (home, *home.parents))
+    except (OSError, RuntimeError):
+        return False
+
+
+def bootstrap_workspace(workspace: Path) -> dict[str, Any]:
+    """Install hooks in a folder above onboarded applications. Safe to repeat."""
+    workspace = workspace.expanduser().resolve()
+    if _is_home_or_above(workspace):
+        # `~/.claude/settings.json` is the user's own configuration: hooks there run in every project.
+        raise ProfileError(f"{workspace} is your home folder or contains it; choose the folder that holds the applications")
+    if (workspace / PROFILE_RELATIVE_PATH).is_file():
+        raise ProfileError(f"{workspace} is an application itself; use bootstrap --project")
+    projects = _find_onboarded_projects(workspace)[:WORKSPACE_PROJECT_LIMIT]
+    if not projects:
+        raise ProfileError(
+            f"no onboarded application below {workspace}; run `{CLI_COMMAND} bootstrap --project <application>` first"
+        )
+    listed = [project.relative_to(workspace).as_posix() for project in projects]
+    actions = install_runtime_hooks(workspace)
+    path = project_write_path(workspace, WORKSPACE_RELATIVE_PATH)
+    old_text = path.read_text(encoding="utf-8") if path.is_file() else None
+    new_text = json.dumps({"schema_version": 1, "projects": listed}, ensure_ascii=False, indent=2) + "\n"
+    actions.append({
+        "target": str(WORKSPACE_RELATIVE_PATH),
+        "change": _write_text_if_changed(path, new_text, old_text, False),
+    })
+    return {"status": "ok", "workspace": str(workspace), "projects": listed, "actions": actions}
+
+
 def _write_text_if_changed(path: Path, new_text: str, old_text: str | None, dry_run: bool) -> str:
     if old_text == new_text:
         return "unchanged"
@@ -2711,6 +3331,8 @@ def codex_instruction_block() -> str:
         "2. Before editing, read `.app-context/invariants/product.md` and the feature note that covers the files you will\n"
         "   change; `triggers` in `.app-context/profile.json` maps files to notes.\n"
         f"3. Before the final response: `{engine} finish --project . --run <run_id>`.\n"
+        "   - `allow`: no issue. If `untouched_features` is not empty, those features use the code you changed:\n"
+        "     check them before you answer.\n"
         "   - `retry`: an error-level issue; fix it and run `finish` again.\n"
         "   - `report` with `user_action_required`: tell the user the findings and ask before changing anything.\n\n"
         "If the command is missing, tell the user and continue without it.\n"
@@ -2914,6 +3536,113 @@ def _detect_validation_commands(project: Path, all_files: list[str]) -> tuple[li
     return stacks, list(dict.fromkeys(quick)), list(dict.fromkeys(full)), notes
 
 
+# Folders whose subfolders are the features (`src/auth`), not features themselves.
+FEATURE_CONTAINERS = {
+    "src", "lib", "app", "apps", "packages", "services", "modules", "internal", "cmd", "pkg", "Sources",
+}
+APPLE_SUFFIXES = (".swift", ".m", ".mm", ".h")
+
+
+def source_files(files: list[str]) -> list[str]:
+    """Application code: known languages, without tests, tooling and assets."""
+    return [
+        path for path in files
+        if infer_role(path) == "source" and PurePosixPath(path).suffix.lower() in LANGUAGE_BY_SUFFIX
+    ]
+
+
+def detect_features(all_files: list[str]) -> list[dict[str, Any]]:
+    """Propose features from the folders that really hold source code.
+
+    `src/auth` and `lib/auth` are one feature; `src/index.ts` is a file, not a
+    feature. A root folder outside the usual containers (`components/` in an Expo
+    project) is a feature itself, except the main folder of an Xcode application,
+    which is a container like `src`. Without any folder, one `core` feature
+    covers the languages found.
+    """
+    sources = source_files(all_files)
+    by_root: dict[str, list[list[str]]] = {}
+    for path in sources:
+        parts = path.split("/")
+        if len(parts) > 1:
+            by_root.setdefault(parts[0], []).append(parts)
+
+    triggers_by_id: dict[str, set[str]] = {}
+
+    def add(name: str, trigger: str) -> None:
+        feature_id = _sanitize_identifier(name, "")
+        if feature_id:
+            triggers_by_id.setdefault(feature_id, set()).add(trigger)
+
+    # Every subfolder of a container counts, also one that holds only data.
+    for path in all_files:
+        parts = path.split("/")
+        if len(parts) >= 3 and parts[0] in FEATURE_CONTAINERS and parts[0] in by_root:
+            add(parts[1], f"{glob.escape(parts[0])}/{glob.escape(parts[1])}/**")
+    for root, entries in by_root.items():
+        if root in FEATURE_CONTAINERS:
+            continue
+        folders = {parts[1] for parts in entries if len(parts) > 2}
+        apple = sum(parts[-1].endswith(APPLE_SUFFIXES) for parts in entries)
+        if apple * 2 > len(entries) and len(folders) > 1 and root != "ios":
+            for folder in folders:
+                add(folder, f"{glob.escape(root)}/{glob.escape(folder)}/**")
+            for parts in entries:
+                if len(parts) == 2:
+                    add(root, glob.escape("/".join(parts)))
+        else:
+            add(root, f"{glob.escape(root)}/**")
+
+    if not triggers_by_id:
+        suffixes = sorted({PurePosixPath(path).suffix for path in sources})
+        triggers_by_id["core"] = (
+            {f"*{suffix}" for suffix in suffixes} if suffixes
+            else {"src/**", "lib/**", "**/*.py", "**/*.ts", "**/*.js"}
+        )
+    return [
+        {
+            "id": feature_id,
+            "triggers": sorted(triggers),
+            "references": [f".app-context/features/{feature_id}.md"],
+        }
+        for feature_id, triggers in sorted(triggers_by_id.items())
+    ]
+
+
+def feature_coverage(all_files: list[str], profile: dict[str, Any]) -> dict[str, Any]:
+    """How much of the application's own source belongs to a feature."""
+    sources = source_files(all_files)
+    patterns = [pattern for feature in profile["features"] for pattern in feature["triggers"]]
+    unmapped = [path for path in sources if not any(path_matches(path, pattern) for pattern in patterns)]
+    return {
+        "source_files": len(sources),
+        "in_a_feature": len(sources) - len(unmapped),
+        "not_in_a_feature": unmapped[:10],
+        "not_in_a_feature_truncated": len(unmapped) > 10,
+    }
+
+
+def _coverage_notes(all_files: list[str], coverage: dict[str, Any]) -> list[str]:
+    total, mapped = coverage["source_files"], coverage["in_a_feature"]
+    if not total:
+        return ["No source files in a known language were found; list your folders in the profile's triggers."]
+    notes = [f"{mapped} of {total} source files belong to a feature."]
+    if mapped < total:
+        notes[0] += " Add triggers for the others (see `coverage`); until then a change to one of them is reported as unmapped."
+    languages: dict[str, int] = {}
+    for path in source_files(all_files):
+        language = LANGUAGE_BY_SUFFIX[PurePosixPath(path).suffix.lower()]
+        languages[language] = languages.get(language, 0) + 1
+    linked = {"python", "javascript", "javascript-react", "typescript", "typescript-react"}
+    if sum(count for language, count in languages.items() if language not in linked) * 2 > total:
+        main = max(languages, key=lambda language: languages[language])
+        notes.append(
+            f"Most of the code is {main}. Links between files are followed only for TypeScript, JavaScript and "
+            "Python, so features that use a changed file are not found here; changes are matched by folder."
+        )
+    return notes
+
+
 def bootstrap_project(
     project: Path,
     *,
@@ -2931,36 +3660,7 @@ def bootstrap_project(
         display_name or project.name.replace("-", " ").replace("_", " ").title()
     )
 
-    # A feature is a directory below a conventional source root. `src/index.ts`
-    # is a file, not a feature; `src/auth` and `lib/auth` are one feature.
-    feature_triggers: dict[str, list[str]] = {}
-    for f in all_files:
-        parts = f.replace("\\", "/").split("/")
-        if len(parts) >= 3 and parts[0] in ("src", "lib", "app", "packages", "services", "modules"):
-            feat_id = _sanitize_identifier(parts[1], "")
-            if not feat_id:
-                continue
-            trigger = f"{parts[0]}/{parts[1]}/**"
-            triggers = feature_triggers.setdefault(feat_id, [])
-            if trigger not in triggers:
-                triggers.append(trigger)
-
-    features: list[dict[str, Any]] = [
-        {
-            "id": feat_id,
-            "triggers": sorted(triggers),
-            "references": [f".app-context/features/{feat_id}.md"],
-        }
-        for feat_id, triggers in sorted(feature_triggers.items())
-    ]
-    if not features:
-        features.append(
-            {
-                "id": "core",
-                "triggers": ["src/**", "lib/**", "**/*.py", "**/*.ts", "**/*.js"],
-                "references": [".app-context/features/core.md"],
-            }
-        )
+    features = detect_features(all_files)
 
     app_context_dir = project_write_path(project, Path(".app-context"))
     invariants_dir = project_write_path(project, app_context_dir / "invariants")
@@ -3013,6 +3713,13 @@ def bootstrap_project(
     else:
         notes.append("Existing profile kept unchanged; detected commands and features were not applied.")
 
+    coverage: dict[str, Any] | None = None
+    try:
+        coverage = feature_coverage(all_files, load_profile(project))
+        notes.extend(_coverage_notes(all_files, coverage))
+    except ProfileError as exc:
+        notes.append(f"The existing profile is not valid: {exc}")
+
     actions: list[dict[str, Any]] = [merge_gitignore(project)]
     installed_hooks: list[str] = []
     if setup_hooks:
@@ -3036,6 +3743,7 @@ def bootstrap_project(
         "map": str(map_dest),
         "detected_stacks": detected_stacks,
         "features_count": len(features),
+        "coverage": coverage,
         "hooks_installed": installed_hooks,
         "actions": actions,
         "notes": notes,
@@ -3139,6 +3847,167 @@ def upgrade_project(
     }
 
 
+def _impact_examples(
+    traversal: dict[str, Any], feature_node_id: str, seeds: set[str]
+) -> list[dict[str, str]]:
+    """Which files of an affected feature use which changed file (up to three)."""
+    nodes, reasons = traversal["nodes"], traversal["reasons"]
+    examples: list[dict[str, str]] = []
+    for reason in reasons[feature_node_id]:
+        current = reason["from"]
+        using = nodes[current].get("path")
+        while current not in seeds:
+            current = reasons[current][0]["from"]
+        changed = nodes[current].get("path")
+        example = {"file": using, "changed": changed}
+        if using and changed and using != changed and example not in examples:
+            examples.append(example)
+    return examples[:3]
+
+
+def previous_map_slice(
+    before: dict[str, Any], after: dict[str, Any], delta_files: list[str]
+) -> dict[str, Any]:
+    """What the refreshed map no longer knows about the changed files.
+
+    A deleted or moved file, and a function removed from a file, are gone from
+    the new map together with the links to them, exactly when it matters who
+    used them. This keeps those links, only from files whose content is the same
+    in both maps: a user that was edited too is part of the change itself.
+    """
+    delta = set(delta_files)
+    known = {node["id"] for node in after["nodes"]}
+    content_after = {
+        node["path"]: node.get("content_sha256") for node in after["nodes"] if node.get("kind") == "file"
+    }
+    unchanged = {
+        node["path"] for node in before["nodes"]
+        if node.get("kind") == "file" and content_after.get(node["path"]) == node.get("content_sha256")
+    }
+    nodes = [
+        {key: node[key] for key in ("id", "kind", "path", "name") if key in node}
+        for node in before["nodes"]
+        if node.get("path") in delta and node["id"] not in known
+    ]
+    removed = {node["id"] for node in nodes}
+    edges = [
+        {key: edge[key] for key in ("kind", "from", "to", "path", "line") if key in edge}
+        for edge in before["edges"]
+        if edge.get("kind") in ("imports", "calls") and edge.get("to") in removed
+        and edge.get("path") in unchanged and edge.get("from") in known
+    ]
+    used = {edge["to"] for edge in edges}
+    return {"nodes": [node for node in nodes if node["id"] in used], "edges": edges}
+
+
+def _with_carryover(map_data: dict[str, Any], carryover: dict[str, Any] | None) -> dict[str, Any]:
+    if not carryover or not carryover.get("nodes"):
+        return map_data
+    known = {node["id"] for node in map_data["nodes"]}
+    return {
+        **map_data,
+        "nodes": map_data["nodes"] + [n for n in carryover["nodes"] if n["id"] not in known],
+        "edges": map_data["edges"] + carryover["edges"],
+    }
+
+
+def _unresolved_imports(map_data: dict[str, Any]) -> dict[tuple[str, str], int]:
+    return {
+        (gap["path"], gap["specifier"]): gap.get("line", 0)
+        for gap in map_data.get("coverage_gaps", [])
+        if gap.get("code") == "unresolved-local-import"
+    }
+
+
+JS_MODULE_FILE = re.compile(
+    r"^(\.(ios|android|native|web|macos|windows|electron|d))?"
+    r"\.(ts|tsx|js|jsx|mjs|cjs|mts|cts|json|vue|svelte)$"
+)
+
+
+def _import_target_exists(project: Path, importer: str, specifier: str) -> bool:
+    """Whether a local import that the map cannot resolve has a target on disk.
+
+    The map resolver is stricter than real bundlers (platform files, `.js`
+    written for a `.ts` file, scaled images, git-ignored output), so its gaps are
+    checked against the directory before anyone is told an import is broken.
+    """
+    parent = PurePosixPath(importer).parent.as_posix()
+    if importer.endswith(".py"):
+        module = specifier.lstrip(".")
+        for _ in range(len(specifier) - len(module) - 1):
+            parent = posixpath.dirname(parent)
+        target = project / parent / module.replace(".", "/")
+        return target.is_dir() or any(target.with_name(target.name + ext).exists() for ext in (".py", ".pyi", ".so", ".pyd"))
+    base = posixpath.normpath(posixpath.join(parent, re.split(r"[?#]", specifier, maxsplit=1)[0]))
+    if base.startswith("../"):
+        return True  # outside the project; not ours to judge
+    target = project / base
+    if target.is_file() or (target / "package.json").is_file():
+        return True
+    try:
+        if target.is_dir() and any(
+            name.startswith("index") and JS_MODULE_FILE.match(name[len("index"):]) for name in os.listdir(target)
+        ):
+            return True
+        siblings = os.listdir(target.parent)
+    except OSError:
+        return False
+    names = {target.name}
+    if target.suffix in (".js", ".jsx", ".mjs", ".cjs"):
+        names.add(target.stem)
+    return any(
+        (sibling.startswith(name) and JS_MODULE_FILE.match(sibling[len(name):]))
+        or (target.suffix and sibling.startswith(target.stem + "@") and sibling.endswith(target.suffix))
+        for sibling in siblings for name in names
+    )
+
+
+def newly_broken_imports(
+    project: Path, before: dict[str, Any], after: dict[str, Any], delta_files: list[str]
+) -> list[dict[str, str]]:
+    """Imports that this change left without a target.
+
+    `before` and `after` are the same map when automatic refresh is off; the
+    links it still has to deleted files are used then.
+    """
+    delta = set(delta_files)
+    targets = {
+        (edge["path"], edge["specifier"]): edge["to"].split(":", 1)[1]
+        for edge in before["edges"]
+        if edge.get("kind") == "imports" and edge.get("resolved") and edge.get("specifier", "").startswith(".")
+    }
+    if after is before:
+        candidates = {key: 0 for key, target in targets.items() if target in delta}
+    else:
+        old_gaps = _unresolved_imports(before)
+        candidates = {
+            key: line for key, line in _unresolved_imports(after).items()
+            if key not in old_gaps and (key[0] in delta or targets.get(key) in delta)
+        }
+    broken = []
+    for (importer, specifier), line in sorted(candidates.items()):
+        if _import_is_broken(project, importer, specifier, line):
+            broken.append({"file": importer, "import": specifier, "line": line})
+    return broken
+
+
+def _import_is_broken(project: Path, importer: str, specifier: str, line: int) -> bool:
+    try:
+        lines = (project / importer).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    if 0 < line <= len(lines):
+        lines = [lines[line - 1]]
+    quoted = re.escape(specifier) if importer.endswith(".py") else rf"['\"]{re.escape(specifier)}['\"]"
+    # The map reads imports line by line, comments included; a comment breaks nothing.
+    # `*` opens a comment line only at its start: `export * from "./pay"` is code.
+    code = (re.sub(r"^\s*\*.*$|(^|\s)(//|#).*$|/\*.*?(\*/|$)", " ", text) for text in lines)
+    if not any(re.search(quoted, text) for text in code):
+        return False
+    return not _import_target_exists(project, importer, specifier)
+
+
 def compact_report(
     project: Path,
     profile: dict[str, Any],
@@ -3148,11 +4017,10 @@ def compact_report(
     map_status: str | None = None,
     depth: int = 3,
     validation_level: str = "quick",
+    carryover: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     features_by_id = {f["id"]: f for f in profile.get("features", [])}
     selected_by_id: dict[str, dict[str, Any]] = {}
-    references: set[str] = set(profile.get("global_invariants", []))
-    validation: set[str] = set()
 
     for feature in profile.get("features", []):
         matched = sorted(
@@ -3171,91 +4039,57 @@ def compact_report(
             "impact_hop": 0,
             "impact_reasons": [],
         }
-        references.update(feature.get("references", []))
-        references.update(feature.get("invariants", []))
-        validation.update(feature.get("validation", []))
 
     impact_summary: dict[str, Any] | None = None
     impacted_file_paths: list[str] = []
     impacted_symbol_names: list[str] = []
 
     freshness = None
-    impact_result: dict[str, Any] = {}
     if map_data is not None:
         actual_map_status = "loaded"
         freshness = check_map_freshness(project, map_data)
         if not freshness["is_fresh"]:
             actual_map_status = "stale"
-        if not files:
-            impact_summary = {
-                "seed_count": 0,
-                "visited_node_count": 0,
-                "impacted_node_count": 0,
-                "depth_reached": 0,
-            }
-        else:
-            impact_result = impact_application_map(
-                map_data,
-                paths=files,
-                symbols=[],
-                depth=depth,
-                direction="dependents",
-                edge_kinds=None,
-            )
-            impact_summary = {
-                "seed_count": impact_result["seed_count"],
-                "visited_node_count": impact_result["visited_node_count"],
-                "impacted_node_count": impact_result["impacted_node_count"],
-                "depth_reached": impact_result["depth_reached"],
-            }
-            for node in impact_result.get("nodes", []):
-                node_id = str(node.get("id", ""))
-                if node.get("kind") == "feature" or node_id.startswith("feature:"):
-                    feature_id = node_id.split(":", 1)[1] if ":" in node_id else node_id
-                    feat_def = features_by_id.get(feature_id)
-                    hop = node.get("impact_hop", 0)
-                    reasons = node.get("impact_reasons", [])
-                    if feature_id in selected_by_id:
-                        entry = selected_by_id[feature_id]
-                        if "impact" not in entry["matched_by"]:
-                            entry["matched_by"].append("impact")
-                        if entry.get("impact_hop", 0) == 0 or hop < entry.get("impact_hop", 0):
-                            entry["impact_hop"] = hop
-                            entry["impact_reasons"] = reasons
-                    else:
-                        selected_by_id[feature_id] = {
-                            "id": feature_id,
-                            "matched_by": ["impact"],
-                            "matched_count": 0,
-                            "matched_files": [],
-                            "matched_files_truncated": False,
-                            "impact_hop": hop,
-                            "impact_reasons": reasons,
-                        }
-                        if feat_def:
-                            references.update(feat_def.get("references", []))
-                            references.update(feat_def.get("invariants", []))
-                            validation.update(feat_def.get("validation", []))
-
-            changed_set = set(files)
-            impacted_file_paths = sorted(
-                {
-                    node["path"]
-                    for node in impact_result.get("nodes", [])
-                    if node.get("kind") == "file"
-                    and node.get("path")
-                    and node["path"] not in changed_set
-                }
-            )
-            impacted_symbol_names = sorted(
-                {
-                    node["name"]
-                    for node in impact_result.get("nodes", [])
-                    if node.get("kind") == "symbol"
-                    and not node.get("is_seed")
-                    and node.get("name")
-                }
-            )
+        graph = _with_carryover(map_data, carryover)
+        seeds = matching_node_ids(graph, paths=files, symbols=[]) if files else set()
+        # Everything is selected from the complete traversal. The limits below
+        # apply only to the lists that are printed.
+        traversal = traverse_impact(
+            graph, seeds, depth=depth, direction="dependents", edge_kinds=None
+        )
+        hops, node_by_id = traversal["hops"], traversal["nodes"]
+        reached = sorted(set(hops) - seeds, key=lambda node_id: (hops[node_id], node_id))
+        impact_summary = {
+            "seed_count": len(seeds),
+            "visited_node_count": len(hops),
+            "impacted_node_count": len(reached),
+            "depth_reached": max(hops.values(), default=0),
+        }
+        for node_id in reached:
+            node = node_by_id[node_id]
+            if node.get("kind") == "feature":
+                feature_id = node_id.split(":", 1)[1] if ":" in node_id else node_id
+                entry = selected_by_id.get(feature_id)
+                if entry is not None:
+                    entry["matched_by"].append("impact")
+                    entry["impact_hop"] = hops[node_id]
+                else:
+                    selected_by_id[feature_id] = {
+                        "id": feature_id,
+                        "matched_by": ["impact"],
+                        "matched_count": 0,
+                        "matched_files": [],
+                        "matched_files_truncated": False,
+                        "impact_hop": hops[node_id],
+                        "impact_reasons": [],
+                        "used_by": _impact_examples(traversal, node_id, seeds),
+                    }
+            elif node.get("kind") == "file" and node.get("path"):
+                impacted_file_paths.append(node["path"])
+            elif node.get("kind") == "symbol" and node.get("name"):
+                impacted_symbol_names.append(node["name"])
+        impacted_file_paths = list(dict.fromkeys(impacted_file_paths))
+        impacted_symbol_names = list(dict.fromkeys(impacted_symbol_names))
     else:
         actual_map_status = map_status or "not-found"
 
@@ -3285,21 +4119,34 @@ def compact_report(
                     "impact_hop": selected_by_id[current_fid].get("impact_hop", 0) + 1,
                     "impact_reasons": [f"depends on feature {current_fid}"],
                 }
-                references.update(dep_def.get("references", []))
-                references.update(dep_def.get("invariants", []))
-                validation.update(dep_def.get("validation", []))
             if dep_id not in visited_deps:
                 visited_deps.add(dep_id)
                 dep_queue.append(dep_id)
 
-    selected_features = sorted(
+    ranked = sorted(
         selected_by_id.values(),
         key=lambda item: (
             0 if "trigger" in item["matched_by"] else 1,
             item.get("impact_hop", 0),
+            0 if "impact" in item["matched_by"] else 1,
             item["id"],
         ),
     )
+    # A wide change reaches most features of an application. Reading every note
+    # selects nothing, so only the changed features and the nearest others are
+    # selected; the rest are named, never dropped silently.
+    direct_count = sum("trigger" in item["matched_by"] for item in ranked)
+    selected_features = ranked[:direct_count + NEAREST_FEATURE_LIMIT]
+    others = ranked[len(selected_features):]
+    also_affected = [item["id"] for item in others if "impact" in item["matched_by"]]
+    also_depends_on = [item["id"] for item in others if "impact" not in item["matched_by"]]
+    references: set[str] = set(profile.get("global_invariants", []))
+    validation: set[str] = set()
+    for item in selected_features:
+        definition = features_by_id.get(item["id"], {})
+        references.update(definition.get("references", []))
+        references.update(definition.get("invariants", []))
+        validation.update(definition.get("validation", []))
 
     commands = profile.get("commands", {}) if isinstance(profile.get("commands"), dict) else {}
     quick_cmds = commands.get("quick", [])
@@ -3358,6 +4205,7 @@ def compact_report(
         "changed_files": files[:REPORT_PATH_LIMIT],
         "changed_files_truncated": len(files) > REPORT_PATH_LIMIT,
         "selected_features": selected_features,
+        "also_affected_features": also_affected,
         "read": sorted(references),
         "feature_validation": sorted(validation),
         "quick_commands": quick_cmds,
@@ -3366,22 +4214,19 @@ def compact_report(
         "coverage_gap": bool(files and not selected_features),
     }
 
+    if also_depends_on:
+        report["also_depends_on_features"] = also_depends_on
+
     if map_data is not None:
         report["map_freshness"] = freshness
         report["impact_summary"] = impact_summary
-        nodes_truncated = bool(impact_result.get("nodes_truncated", False))
+        # Nearest first, so what a limit cuts off is what matters least.
         report["impacted_file_count"] = len(impacted_file_paths)
-        report["impacted_files"] = impacted_file_paths[:REPORT_PATH_LIMIT]
-        report["impacted_files_truncated"] = (
-            len(impacted_file_paths) > REPORT_PATH_LIMIT
-            or (nodes_truncated and bool(impacted_file_paths))
-        )
+        report["impacted_files"] = impacted_file_paths[:IMPACT_REPORT_LIMIT]
+        report["impacted_files_truncated"] = len(impacted_file_paths) > IMPACT_REPORT_LIMIT
         report["impacted_symbol_count"] = len(impacted_symbol_names)
-        report["impacted_symbols"] = impacted_symbol_names[:REPORT_PATH_LIMIT]
-        report["impacted_symbols_truncated"] = (
-            len(impacted_symbol_names) > REPORT_PATH_LIMIT
-            or (nodes_truncated and bool(impacted_symbol_names))
-        )
+        report["impacted_symbols"] = impacted_symbol_names[:IMPACT_REPORT_LIMIT]
+        report["impacted_symbols_truncated"] = len(impacted_symbol_names) > IMPACT_REPORT_LIMIT
 
     twin_analysis = analyze_twin_synchronization(project, files, profile)
     report["twin_analysis"] = twin_analysis
@@ -3404,7 +4249,7 @@ def capture_baseline(project: Path) -> dict[str, Any]:
     try:
         dirty_tracked = sorted(
             p
-            for p in set(git_output(project, ["diff", "--name-only", "HEAD"]))
+            for p in set(_git_changed_paths(project, "HEAD"))
             if _is_task_relevant_path(p)
         )
     except Exception:
@@ -3430,6 +4275,8 @@ def capture_baseline(project: Path) -> dict[str, Any]:
         "dirty_tracked": dirty_tracked,
         "dirty_hashes": dirty_hashes,
         "untracked": untracked,
+        "untracked_hashes": _untracked_identities(project, untracked),
+        "context_files": _curated_context_snapshot(project),
         "captured_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -3438,7 +4285,7 @@ def compute_task_delta(project: Path, baseline: dict[str, Any]) -> list[str]:
     try:
         current_dirty = {
             p
-            for p in git_output(project, ["diff", "--name-only", "HEAD"])
+            for p in _git_changed_paths(project, "HEAD")
             if _is_task_relevant_path(p)
         }
     except Exception:
@@ -3472,9 +4319,7 @@ def compute_task_delta(project: Path, baseline: dict[str, Any]) -> list[str]:
         try:
             delta_files.update(
                 p
-                for p in git_output(
-                    project, ["diff", "--name-only", f"{baseline_commit}..{current_commit}"]
-                )
+                for p in _git_changed_paths(project, f"{baseline_commit}..{current_commit}")
                 if _is_task_relevant_path(p)
             )
         except Exception:
@@ -3493,6 +4338,15 @@ def compute_task_delta(project: Path, baseline: dict[str, Any]) -> list[str]:
     for path_str in current_dirty & base_dirty:
         current_hash = _sha256_file(project / path_str)
         if current_hash != base_dirty_hashes.get(path_str):
+            delta_files.add(path_str)
+
+    # Untracked files have no version in git to compare with, so the baseline
+    # keeps their identity. It also tells whether a file that was only staged or
+    # committed during the task really changed. Older run records have no hashes.
+    for path_str, recorded in (baseline.get("untracked_hashes") or {}).items():
+        if _untracked_identity(project, path_str, recorded) == recorded:
+            delta_files.discard(path_str)
+        else:
             delta_files.add(path_str)
 
     return sorted(delta_files)
@@ -3614,6 +4468,7 @@ def get_run_status(project: Path, run_id: str) -> dict[str, Any]:
         "updated_at": record.get("updated_at"),
         "delta_files_count": len(delta),
         "delta_files": delta[:REPORT_PATH_LIMIT],
+        "context_files": changed_context_files(project, record["baseline"]),
     }
 
 
@@ -3635,17 +4490,26 @@ def _map_auto_refresh_enabled(project: Path) -> bool:
 
 def refresh_map_if_stale(project: Path, map_path: Path = MAP_RELATIVE_PATH) -> dict[str, Any]:
     """Bring the generated map up to date. Generated data only; never curated files."""
+    return _refresh_map(project, map_path)[0]
+
+
+def _refresh_map(
+    project: Path, map_path: Path
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    """Refresh the map and return (outcome, map before, map after)."""
     project = project.expanduser().resolve()
     target = map_path if map_path.is_absolute() else project / map_path
     if not target.is_file():
-        return {"status": "absent"}
-    if not _map_auto_refresh_enabled(project):
-        return {"status": "disabled"}
+        return {"status": "absent"}, None, None
+    refresh = _map_auto_refresh_enabled(project)
+    existing: dict[str, Any] | None = None
     try:
         existing = load_application_map(project, map_path)
+        if not refresh:
+            return {"status": "disabled"}, existing, existing
         freshness = check_map_freshness(project, existing)
         if freshness["is_fresh"]:
-            return {"status": "fresh"}
+            return {"status": "fresh"}, existing, existing
         started = time.monotonic()
         refreshed = refresh_application_map(project, existing)
         write_application_map(project, refreshed, map_path)
@@ -3653,9 +4517,53 @@ def refresh_map_if_stale(project: Path, map_path: Path = MAP_RELATIVE_PATH) -> d
             "status": "refreshed",
             "reasons": freshness["stale_reasons"],
             "seconds": round(time.monotonic() - started, 3),
-        }
+        }, existing, refreshed
     except (MapError, OSError, ValueError) as exc:
-        return {"status": "error", "error": str(exc)}
+        return ({"status": "error", "error": str(exc)} if refresh else {"status": "disabled"}), existing, existing
+
+
+ISSUE_LIST_LIMIT = 5
+
+
+def _more(count: int, limit: int = ISSUE_LIST_LIMIT) -> str:
+    return f" and {count - limit} more" if count > limit else ""
+
+
+def untouched_features(selected: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Selected features that use the changed code while none of their own files changed."""
+    return [
+        item for item in selected if "impact" in item["matched_by"] and "trigger" not in item["matched_by"]
+    ]
+
+
+def turn_note(
+    project: Path, features: list[dict[str, Any]], others: list[str], edited_notes: list[str]
+) -> str:
+    """What the agent should hear at the end of a turn that has no issue to report.
+
+    `features` are entries of `untouched_features`, `others` the affected features
+    beyond the nearest ones, `edited_notes` the feature notes this turn changed.
+    """
+    lines: list[str] = []
+    if features:
+        notes = {f["id"]: f.get("references", []) for f in (_loaded_profile(project) or {}).get("features", [])}
+        lines.append("Context Guardian: features you did not edit use the code you changed.")
+        for item in features:
+            uses = "; ".join(f"{use['file']} uses {use['changed']}" for use in item.get("used_by", [])[:2])
+            read = ", ".join(notes.get(item["id"], [])[:2])
+            lines.append(f"- {item['id']}" + (f": {uses}" if uses else "") + (f" (note: {read})" if read else ""))
+        if others:
+            lines.append(f"Further away: {', '.join(others[:10])}{_more(len(others), 10)}.")
+        lines.append(
+            "This is information, not an error. If you have not considered them yet, check that they "
+            "still work with the change; tell the user only if something needs attention."
+        )
+    if edited_notes:
+        lines.append(
+            f"Context Guardian: feature notes edited in this turn: {', '.join(edited_notes[:ISSUE_LIST_LIMIT])}"
+            f"{_more(len(edited_notes))}. If you have not told the user what changed there, do so in one sentence."
+        )
+    return "\n".join(lines)
 
 
 def evaluate_issues(
@@ -3664,6 +4572,9 @@ def evaluate_issues(
     *,
     map_path: Path = MAP_RELATIVE_PATH,
     validation_level: str = "quick",
+    map_data: dict[str, Any] | None = None,
+    carryover: dict[str, Any] | None = None,
+    context_changes: list[dict[str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
     """Judge a set of changed files. The single source of truth for findings.
 
@@ -3671,6 +4582,10 @@ def evaluate_issues(
     this, so a finding means the same thing however it was noticed. It reads;
     it writes nothing and keeps no run state, which is what makes it safe to
     call on a timer from outside any conversation.
+
+    `map_data` saves loading a map the caller already has. `carryover` is what
+    this change removed from the map (see `previous_map_slice`) and
+    `context_changes` the profile, rules and notes it edited.
     """
 
     profile = None
@@ -3684,9 +4599,8 @@ def evaluate_issues(
         # that is sitting right there.
         profile_error = str(error) if (project / PROFILE_RELATIVE_PATH).is_file() else None
 
-    map_data = None
     target_map = (project / map_path).resolve() if not map_path.is_absolute() else map_path.resolve()
-    if target_map.is_file():
+    if map_data is None and target_map.is_file():
         try:
             map_data = load_application_map(project, map_path)
         except MapError:
@@ -3701,6 +4615,7 @@ def evaluate_issues(
             map_data=map_data,
             depth=3,
             validation_level=validation_level,
+            carryover=carryover,
         )
 
     issues: list[dict[str, Any]] = []
@@ -3776,6 +4691,37 @@ def evaluate_issues(
                     }
                 )
 
+    # Keeping a feature note up to date is part of ordinary work, so an edited note
+    # is only mentioned (see `turn_note`). A rule, the profile, or anything deleted
+    # is what the whole check rests on: the person hears about it.
+    weighty = [item for item in context_changes or [] if item["kind"] != "note" or item["change"] == "deleted"]
+    if weighty:
+        issues.append(
+            {
+                "code": "context-files-changed",
+                "severity": "warning",
+                "message": "Rules this project is checked against were edited: " + ", ".join(
+                    f"{item['path']} ({item['change']})" for item in weighty[:ISSUE_LIST_LIMIT]
+                ) + _more(len(weighty)),
+                "paths": [item["path"] for item in weighty],
+                "action": "Show the user what changed in these files and confirm it was intended.",
+            }
+        )
+
+    broken = (carryover or {}).get("broken_imports", [])
+    if broken:
+        issues.append(
+            {
+                "code": "broken-import",
+                "severity": "warning",
+                "message": "Imports without a target after this change: " + ", ".join(
+                    f"{item['file']} -> {item['import']}" for item in broken[:ISSUE_LIST_LIMIT]
+                ) + _more(len(broken)),
+                "paths": list(dict.fromkeys(item["file"] for item in broken))[:REPORT_PATH_LIMIT],
+                "action": "Point these imports at the new location, or restore the file.",
+            }
+        )
+
     twin_analysis = analyze_twin_synchronization(project, delta_files, profile)
     for unsync in twin_analysis.get("unsynchronized_twins", []):
         issues.append(
@@ -3809,12 +4755,38 @@ def finish_run(
 ) -> dict[str, Any]:
     record = load_run(project, run_id)
     delta_files = compute_task_delta(project, record["baseline"])
-    map_refresh = (
-        refresh_map_if_stale(project, map_path) if delta_files else {"status": "skipped"}
-    )
+    context_changes = changed_context_files(project, record["baseline"])
+    map_refresh: dict[str, Any] = {"status": "skipped"}
+    before = after = None
+    if delta_files:
+        map_refresh, before, after = _refresh_map(project, map_path)
+
+    # The refresh above forgets deleted files and who used them. An earlier
+    # `finish` of the same run may already have refreshed the map, so what it
+    # removed is kept in the run record.
+    carryover = record.get("impact_carryover") or {"nodes": [], "edges": [], "broken_imports": []}
+    carryover["broken_imports"] = [
+        item for item in carryover["broken_imports"]
+        if _import_is_broken(project, item["file"], item["import"], 0)
+    ]
+    if before is not None and after is not None:
+        if after is not before:
+            removed = previous_map_slice(before, after, delta_files)
+            for key in ("nodes", "edges"):
+                carryover[key] = carryover[key] + [x for x in removed[key] if x not in carryover[key]]
+        known = {(item["file"], item["import"]) for item in carryover["broken_imports"]}
+        carryover["broken_imports"] += [
+            item for item in newly_broken_imports(project, before, after, delta_files)
+            if (item["file"], item["import"]) not in known
+        ]
+
     issues, coverage_gaps, report = evaluate_issues(
-        project, delta_files, map_path=map_path, validation_level=validation_level
+        project, delta_files, map_path=map_path, validation_level=validation_level,
+        map_data=after, carryover=carryover, context_changes=context_changes,
     )
+    selected = report["selected_features"] if report else []
+    untouched = [item["id"] for item in untouched_features(selected)]
+    also_affected = report["also_affected_features"] if report else []
     if map_refresh.get("status") == "error":
         issues.append(
             {
@@ -3839,6 +4811,11 @@ def finish_run(
         decision = "allow"
         record["status"] = "CLEAN"
         summary = "Context Guardian found no actionable issue."
+        if untouched:
+            summary = (
+                f"No issue found. Features you did not edit use the changed code: {', '.join(untouched)}"
+                f"{_more(len(untouched) + len(also_affected), len(untouched))}."
+            )
     elif errors and current_retries < max_retries:
         decision = "retry"
         record["retry_count"] = current_retries + 1
@@ -3859,6 +4836,12 @@ def finish_run(
             "Describe them and ask before changing anything."
         )
 
+    # Kept after a report as well: the map no longer shows the problem, and asking
+    # again must not turn an import that is still broken into a clean result.
+    if any(carryover.values()):
+        record["impact_carryover"] = carryover
+    else:
+        record.pop("impact_carryover", None)
     save_run(project, record)
 
     return {
@@ -3876,22 +4859,30 @@ def finish_run(
             "Describe these findings to the user in plain language and ask whether "
             "to fix them. Do not change anything on your own."
             if warnings and not errors
+            else "Check the features in untouched_features against this change before you answer."
+            if untouched and not issues
             else ""
         ),
         "error_count": len(errors),
         "warning_count": len(warnings),
         "changed_count": len(delta_files),
         "changed_files": delta_files[:REPORT_PATH_LIMIT],
+        "context_files": context_changes,
         "issues": issues,
         "coverage_gaps": coverage_gaps,
-        "selected_features": report.get("selected_features", []) if report else [],
+        "selected_features": selected,
+        "also_affected_features": also_affected,
+        **({"also_depends_on_features": report["also_depends_on_features"]}
+           if report and "also_depends_on_features" in report else {}),
+        "untouched_features": untouched,
+        "impacted_file_count": report.get("impacted_file_count", 0) if report else 0,
         "read": report.get("read", []) if report else [],
         "feature_validation": report.get("feature_validation", []) if report else [],
         "quick_commands": report.get("quick_commands", []) if report else [],
         "validation_level": validation_level,
         "validation_plan": report.get("validation_plan", []) if report else [],
         "map_refresh": map_refresh,
-        "truncated": False,
+        "truncated": len(delta_files) > REPORT_PATH_LIMIT,
     }
 
 
@@ -4021,6 +5012,7 @@ def _worktree_signature(project: Path) -> str:
     """A cheap fingerprint of the working tree, to skip unchanged scans."""
     try:
         paths = changed_files(project, None)
+        paths += [item["path"] for item in uncommitted_context_files(project)]
     except Exception:
         return ""
     parts = []
@@ -4043,7 +5035,8 @@ def scan_once(
     """One pass: look at the working tree, judge it, queue anything new."""
     delta_files = changed_files(project, None)
     issues, coverage_gaps, _report = evaluate_issues(
-        project, delta_files, map_path=map_path, validation_level=validation_level
+        project, delta_files, map_path=map_path, validation_level=validation_level,
+        context_changes=uncommitted_context_files(project),
     )
     queued = queue_findings(project, issues)
     return {
@@ -4329,7 +5322,12 @@ def build_parser() -> argparse.ArgumentParser:
     bootstrap_parser = subparsers.add_parser(
         "bootstrap", help="bootstrap application profile, map, and runtime hooks"
     )
-    bootstrap_parser.add_argument("--project", required=True, type=Path)
+    bootstrap_target = bootstrap_parser.add_mutually_exclusive_group(required=True)
+    bootstrap_target.add_argument("--project", type=Path)
+    bootstrap_target.add_argument(
+        "--workspace", type=Path,
+        help="folder above onboarded applications: hooks for agent sessions opened there",
+    )
     bootstrap_parser.add_argument("--app-id", help="application ID")
     bootstrap_parser.add_argument("--display-name", help="display name")
     bootstrap_parser.add_argument("--no-hooks", action="store_true", help="skip installing runtime hooks")
@@ -4576,6 +5574,8 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
                 refresh_map=not args.no_map,
             )
+        elif args.command == "bootstrap" and args.workspace:
+            result = bootstrap_workspace(args.workspace)
         elif args.command == "bootstrap":
             result = bootstrap_project(
                 project,
@@ -4610,6 +5610,9 @@ def main(argv: list[str] | None = None) -> int:
                 depth=args.depth,
                 validation_level=getattr(args, "validation_level", "quick"),
             )
+            context_changes = uncommitted_context_files(project, args.base)
+            if context_changes:
+                result["context_files"] = context_changes
     except (ProfileError, MapError, LifecycleError) as exc:
         print(
             json.dumps(
