@@ -217,7 +217,11 @@ known to write, delete, deploy or push, but not the programs it starts; `safe` m
   `--no-install` or a local installation.
 - Findings moved from `.app-context/findings.json` to the user's configuration, since a repository
   could ship that file and have its text read as a finding. An old file is ignored.
-- Profile paths that lead outside the project are invalid.
+- Notes that lead outside the project are listed but not handed to an agent. The profile stays
+  valid, because an earlier version accepted them and a refused profile checks nothing.
+- Git has 15 seconds to answer, less than a hook has, so that silence is reported too.
+- Shells differ in comments, globs and splitting. Text they read differently needs approval; the
+  classifier does not guess which shell runs it. Variables are on a list of harmless ones.
 - The files are compared with the map once per `finish`; the result is handed on.
 
 ### 2026-12-28: See more of the code, and keep the map local

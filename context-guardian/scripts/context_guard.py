@@ -239,6 +239,10 @@ class GitError(LifecycleError):
         self.returncode = returncode
 
 
+class GitTimeout(GitError):
+    """Git was started and is still silent: a lock, a sleeping disk, a stuck network folder."""
+
+
 def require_string(value: Any, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ProfileError(f"{field} must be a non-empty string")
@@ -260,14 +264,8 @@ def _leads_outside(path: str) -> bool:
     return normalized in ("..", "~") or bool(re.match(r"(\.\./|/|~[^/]*/|\$|[A-Za-z]:)", normalized))
 
 
-def require_project_paths(value: Any, field: str, *, allow_empty: bool = True) -> None:
-    for item in require_string_list(value, field, allow_empty=allow_empty):
-        if _leads_outside(item):
-            raise ProfileError(f"{field} must stay inside the project: {item}")
-
-
 def split_by_location(project: Path, references: set[str]) -> tuple[list[str], list[str]]:
-    """References that stay in the project, and those a symlink leads out of it.
+    """References that stay in the project, and those that leave it, by their text or through a symlink.
 
     An agent is told to read these files, so the repository must not be able to
     point it at a file of the person using it.
@@ -277,6 +275,8 @@ def split_by_location(project: Path, references: set[str]) -> tuple[list[str], l
     outside: list[str] = []
     for reference in sorted(references):
         try:
+            if _leads_outside(reference):
+                raise ValueError(reference)
             (root / reference).resolve().relative_to(root)
             inside.append(reference)
         except (ValueError, OSError, RuntimeError):
@@ -308,9 +308,9 @@ def validate_profile(profile: dict[str, Any]) -> None:
             raise ProfileError(f"duplicate feature id: {feature_id}")
         seen.add(feature_id)
         require_string_list(feature.get("triggers"), f"{prefix}.triggers", allow_empty=False)
-        require_project_paths(feature.get("references"), f"{prefix}.references", allow_empty=False)
+        require_string_list(feature.get("references"), f"{prefix}.references", allow_empty=False)
         if "invariants" in feature:
-            require_project_paths(feature["invariants"], f"{prefix}.invariants")
+            require_string_list(feature["invariants"], f"{prefix}.invariants")
         for optional in ("validation", "depends_on"):
             if optional in feature:
                 require_string_list(feature[optional], f"{prefix}.{optional}")
@@ -323,7 +323,7 @@ def validate_profile(profile: dict[str, Any]) -> None:
                 raise ProfileError(f"features[{index}].depends_on cannot depend on itself: {dep}")
 
     if "global_invariants" in profile:
-        require_project_paths(profile["global_invariants"], "global_invariants")
+        require_string_list(profile["global_invariants"], "global_invariants")
     if "intentional_differences" in profile:
         require_string_list(profile["intentional_differences"], "intentional_differences")
     if "stacks" in profile:
@@ -380,21 +380,38 @@ def load_profile(project: Path) -> dict[str, Any]:
     return value
 
 
-def _git_lines(project: Path, args: list[str]) -> list[str]:
-    """Output lines of a git command; a failure is raised, never an empty answer."""
+# The runtime ends a hook after CLAUDE_HOOK_TIMEOUT_SECONDS, and then nobody is told
+# anything. One silent call has to leave time to say so, for several applications too:
+# after it the project is not asked again for a while.
+GIT_TIMEOUT_SECONDS = 15.0
+GIT_PAUSE_SECONDS = 30.0
+_git_silent_since: dict[str, float] = {}
+
+
+def _run_git(project: Path, args: list[str], **options: Any) -> subprocess.CompletedProcess[Any]:
+    timed_out = f"git did not answer within {GIT_TIMEOUT_SECONDS:g} seconds"
+    silent_since = _git_silent_since.get(str(project))
+    if silent_since is not None and time.monotonic() - silent_since < GIT_PAUSE_SECONDS:
+        raise GitTimeout(timed_out)
     try:
         process = subprocess.run(
             ["git", "-C", str(project), "-c", "core.quotePath=false", *args],
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            encoding="utf-8",
-            errors="replace",
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=GIT_TIMEOUT_SECONDS, **options,
         )
+    except subprocess.TimeoutExpired as exc:
+        _git_silent_since[str(project)] = time.monotonic()
+        raise GitTimeout(timed_out) from exc
     except FileNotFoundError as exc:
         raise GitError("git was not found. Install it, or add its folder to PATH, then run this again") from exc
     except OSError as exc:
         raise GitError(f"git could not be started: {exc}") from exc
+    _git_silent_since.pop(str(project), None)
+    return process
+
+
+def _git_lines(project: Path, args: list[str]) -> list[str]:
+    """Output lines of a git command; a failure is raised, never an empty answer."""
+    process = _run_git(project, args, encoding="utf-8", errors="replace")
     if process.returncode != 0:
         said = process.stderr.strip().splitlines()
         raise GitError(said[0][:300] if said else f"git {args[0]} failed", process.returncode)
@@ -628,7 +645,7 @@ def _profile_context_paths(profile: dict[str, Any] | None) -> set[str]:
     generated = (".app-context/runs/", ".app-context/generated/")
     return {
         path for path in map(_normalized_path, selected)
-        if not path.startswith(("../", "/", *generated))
+        if not _leads_outside(path) and not path.startswith(generated)
     }
 
 
@@ -677,22 +694,11 @@ def uncommitted_context_files(project: Path, base: str | None = None) -> list[di
 
 def _git_file_inventory(project: Path) -> list[str] | None:
     try:
-        process = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(project),
-                "ls-files",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-                "-z",
-            ],
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-    except OSError:
+        process = _run_git(project, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
+    except GitTimeout as exc:
+        # A repository; without git its ignored files would be taken for its own.
+        raise MapError(str(exc)) from exc
+    except GitError:
         return None  # git is not installed
     if process.returncode != 0:
         return None
@@ -1199,9 +1205,31 @@ def resolve_import_targets(
     return [target] if target else []
 
 
+class ProjectFiles(set):  # type: ignore[type-arg]
+    """The files of a project, with those a dotted module name can mean found by its last part."""
+
+    _by_name: dict[str, list[str]] | None = None
+
+    @classmethod
+    def of(cls, file_paths: set[str]) -> ProjectFiles:
+        return file_paths if isinstance(file_paths, cls) else cls(file_paths)
+
+    def named(self, name: str) -> list[str]:
+        if self._by_name is None:
+            self._by_name = {}
+            for path in self:
+                folder, _, file_name = path.rpartition("/")
+                stem, _, suffix = file_name.rpartition(".")
+                if suffix in ("py", "kt", "java"):
+                    key = folder.rpartition("/")[2] if file_name == "__init__.py" else stem
+                    self._by_name.setdefault(key, []).append(path)
+        return self._by_name.get(name, [])
+
+
 def _resolve_module_name(
     importer_path: str, specifier: str, language: str, file_paths: set[str]
 ) -> str | None:
+    same_name = ProjectFiles.of(file_paths).named(specifier.rpartition(".")[2])
     importer_parent = PurePosixPath(importer_path).parent.as_posix()
 
     if language == "python":
@@ -1227,7 +1255,7 @@ def _resolve_module_name(
             return exact
         suffixes = (f"/{module_path}.py", f"/{module_path}/__init__.py")
         return _unique_existing(
-            [path for path in file_paths if path.endswith(suffixes)], file_paths
+            [path for path in same_name if path.endswith(suffixes)], file_paths
         )
 
     if language in {"kotlin", "java"}:
@@ -1235,7 +1263,7 @@ def _resolve_module_name(
         suffixes = (f"/{module_path}.kt", f"/{module_path}.java")
         candidates = [
             path
-            for path in file_paths
+            for path in same_name
             if path in {f"{module_path}.kt", f"{module_path}.java"}
             or path.endswith(suffixes)
         ]
@@ -1257,6 +1285,7 @@ def resolve_import_edges(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     resolved_edges: list[dict[str, Any]] = []
     gaps: list[dict[str, Any]] = []
+    file_paths = ProjectFiles.of(file_paths)  # one index for all of them
     for edge in edges:
         if edge.get("kind") != "imports":
             resolved_edges.append(edge)
@@ -2294,12 +2323,24 @@ READING_SUBCOMMANDS = {"run", "check", "format", "scan", "lint", "analyze", "rel
 ARGUMENT_FILE_TOOLS = {"tsc", "mypy", "pytest"}  # `mypy @file` takes its options from the file
 RUNNER_OPTIONS = {"--no-install", "--no", "--offline", "--prefer-offline", "--quiet", "-q", "--silent", "--"}
 NPM_OPTIONS_ELSEWHERE = ("scriptshell", "shell", "prefix", "userconfig", "globalconfig", "nodeoptions")
-RUNNING_VARIABLES = re.compile(
-    r"^(PATH|LD_\w+|DYLD_\w+|BASH_ENV|ENV|SHELL|PYTHONSTARTUP|PYTHONHOME|PYTEST_ADDOPTS|PYTEST_PLUGINS|RUBYOPT|PERL5OPT"
-    r"|_?JAVA_(TOOL_)?OPTIONS|JAVA_OPTS|GRADLE_OPTS|GOFLAGS|GIT_\w+|RUSTC\w*|CARGO_(BUILD|TARGET|ENCODED)_\w+|MAKEFLAGS"
-    r"|npm_config_\w+)$", re.IGNORECASE,
+# Variables that change how a check talks, not what it runs or where it writes. Tools
+# read far more of them than could be listed as bad (`JAVA_HOME`, `CC`, `RUFF_OUTPUT_FILE`).
+HARMLESS_VARIABLES = re.compile(
+    r"^(CI|NODE_ENV|BABEL_ENV|DEBUG|NO_COLOR|FORCE_COLOR|CLICOLOR(_FORCE)?|NODE_DISABLE_COLORS|COLORTERM|TERM|COLUMNS"
+    r"|LINES|TZ|LANG|LANGUAGE|LC_[A-Z]+|DO_NOT_TRACK|HUSKY|NODE_NO_WARNINGS|ESLINT_USE_FLAT_CONFIG|EXPO_PUBLIC_\w+"
+    r"|EXPO_(NO_TELEMETRY|OFFLINE)|PYTHON(DONTWRITEBYTECODE|UNBUFFERED|HASHSEED|UTF8|IOENCODING|FAULTHANDLER|DEVMODE"
+    r"|NOUSERSITE)|PYTEST_DISABLE_PLUGIN_AUTOLOAD|RUST_(BACKTRACE|LOG)|CARGO_(TERM_COLOR|INCREMENTAL)|GOMAXPROCS)$"
 )
-RUNNING_VALUES = re.compile(r"(^|\s)-(r|-require|-import|-loader|-experimental-loader|-env-file)\b|linker")
+# These carry options or a folder, so the value has to be known as well.
+HARMLESS_VALUES = {
+    "NODE_OPTIONS": re.compile(
+        r"(\s*--(max[-_](old|semi)[-_]space[-_]size|stack[-_]size|stack-trace-limit|unhandled-rejections)[= ][\w-]+"
+        r"|\s*--(experimental-vm-modules|experimental-strip-types|no-warnings|no-deprecation|trace-warnings"
+        r"|trace-deprecation|trace-uncaught|enable-source-maps|openssl-legacy-provider|expose-gc)(?=\s|$))*\s*"
+    ),
+    "RUSTFLAGS": re.compile(r"(\s*-[ADFW]\s*[\w:-]+|\s*--cfg[= ][\w=]+)*\s*"),
+    "PYTHONPATH": re.compile(r"(?!/|.*\.\.)[\w./-]*"),  # a folder of the project
+}
 PACKAGE_MANAGERS = ("npm", "yarn", "pnpm", "bun")
 VERIFICATION_SCRIPT_NAME = re.compile(
     r"^(test|tests|lint|typecheck|type-check|types|check|tsc|verify|validate)([:._-][\w:.-]*)?$",
@@ -2485,8 +2526,8 @@ def _package_call_verdict(segment: str, scripts: dict[str, str]) -> dict[str, An
 def _shell_text_reasons(text: str, scripts: dict[str, str], seen: set[str]) -> list[str]:
     """Reasons for approval in shell text: a script's body, or `sh -c` text."""
     # Silencing output changes nothing: `tsc --noEmit > /dev/null 2>&1`.
-    segments, balanced = _scan_shell(re.sub(r"\d?>\s*/dev/null|\d>&\d", " ", text))
-    reasons = [] if balanced else ["Unclosed quote"]
+    segments, doubt = _scan_shell(re.sub(r"\d?>\s*/dev/null(?![^\s;&|)])|\d>&\d", " ", text))
+    reasons = [doubt] if doubt else []
     for segment in segments:
         verdict = _pattern_verdict(segment) or _program_verdict(_segment_tokens(segment) or [], scripts, seen)
         reasons.extend(verdict["reasons"] if verdict else [])
@@ -2834,6 +2875,39 @@ def _unsafe_option_reason(segment: str) -> str | None:
     return None
 
 
+def _unquoted(segment: str) -> str:
+    """The segment without its quotes; what they made literal can no longer be mistaken for syntax."""
+    result: list[str] = []
+    quote = ""
+    for character in segment:
+        if quote:
+            if character == quote:
+                quote = ""
+            else:
+                result.append("x" if re.match(r"[\s$(){}<>,=#*?~]", character) else character)
+        elif character in "'\"":
+            quote = character
+        else:
+            result.append(character)
+    return "".join(result)
+
+
+def _expansion_reason(segment: str, tokens: list[str]) -> str | None:
+    """Text the shell replaces before the tool sees it, so its options are not known."""
+    plain = _unquoted(segment)
+    if re.search(r"\$\S", plain) or any(token.startswith("$") for token in tokens):
+        return "Shell variable whose value is not known"
+    if re.search(r"[()]|<<", plain):  # `f () ...`, zsh's `*(e:...:)`, a here-document
+        return "Shell syntax that is not read"
+    if re.search(r"\{([^}\s]*,)?-", plain) or re.search(r"(^|\s)(-\S*)?\{\S*(,|\.\.)", plain):
+        return "Brace expansion that can add options"
+    for word in plain.split():
+        if not ENV_ASSIGNMENT.match(word):
+            # `PATH+=...` and `A[0]=...` are assignments too; what looks like the tool is their value.
+            return "Assignment that is not read" if re.match(r"[A-Za-z_]\w*(\[[^\]]*\])?\+?=", word) else None
+    return None
+
+
 def _unlisted_reason(segment: str, project: Path | None) -> str | None:
     """Why a command that looks like a check is still not run unasked.
 
@@ -2847,14 +2921,17 @@ def _unlisted_reason(segment: str, project: Path | None) -> str | None:
     tokens = _segment_tokens(segment) or []
     for assignment in words[:len(words) - len(tokens)]:
         name, value = assignment.split("=", 1)
-        if RUNNING_VARIABLES.match(name) or (name in ("NODE_OPTIONS", "RUSTFLAGS") and RUNNING_VALUES.search(value)):
-            return f"Variable that can make the tool run something else: {name}"
-    for token in tokens:
-        if re.search(r"\{([^}]*,)?-", token):
-            return "Brace expansion that can add options"
-        if token.startswith("$"):
-            return "Shell variable whose value is not known"
+        if not (HARMLESS_VALUES[name].fullmatch(value) if name in HARMLESS_VALUES else HARMLESS_VARIABLES.match(name)):
+            return f"Variable not known to be harmless: {name}"
+    reason = _expansion_reason(segment, tokens)
+    if reason:
+        return reason
     tool, args, runner = _checker(tokens)
+    if tool == "npm":
+        for name, _ in _given_options(tool, args[:args.index("--")] if "--" in args else args):
+            # `-w x`, `-ws`, `--workspaces`, and the shortened `--work`.
+            if name == "w" or (len(name) > 2 and "workspaces".startswith(name)):
+                return "Script of another package, which is not read"
     if runner is not None:
         other = [option for option in runner if option not in RUNNER_OPTIONS]
         if other:
@@ -3031,7 +3108,7 @@ SHELL_ESCAPE_PATTERNS = [
     (re.compile(r"\$\(|`"), "Command substitution"),
     (re.compile(r"[<>=]\("), "Process substitution"),
     (re.compile(r"\$\{[^}]*\}"), "Parameter expansion"),
-    (re.compile(r">\s*\S"), "Output redirection"),
+    (re.compile(r">"), "Output redirection"),
     (re.compile(r"\bxargs\b|\beval\b|\bsource\b|^\s*\.\s"), "Indirect command execution"),
     (re.compile(r"\\"), "Backslash escape"),
     (re.compile(r"[\x00-\x08\x0b-\x1f\x7f]"), "Control character"),
@@ -3091,19 +3168,26 @@ def _classify_segment(
     }
 
 
-def _scan_shell(command: str) -> tuple[list[str], bool]:
-    """Split on shell operators the way a POSIX shell reads quotes.
+UNCLOSED_QUOTE = "Unclosed quote"
+
+
+def _scan_shell(command: str) -> tuple[list[str], str | None]:
+    """Split on shell operators the way a POSIX shell reads quotes and comments.
 
     Inside single quotes nothing is special, not even a backslash; elsewhere a
-    backslash makes the next character literal. Returns the segments and
-    whether every quote was closed.
+    backslash makes the next character literal, and `#` at the start of a word
+    begins a comment. Returns the segments and a reason to doubt them, if any:
+    where shells differ, a wrong guess would hide the rest of the command.
     """
     segments: list[str] = []
     current: list[str] = []
     quote: str | None = None
+    doubt: str | None = None
     index = 0
     while index < len(command):
         character = command[index]
+        if quote and character in "\r\n":
+            doubt = doubt or "Line break inside quotes"
         if quote == "'":
             current.append(character)
             if character == "'":
@@ -3125,6 +3209,13 @@ def _scan_shell(command: str) -> tuple[list[str], bool]:
             current.append(character)
             index += 1
             continue
+        if character == "#" and (index == 0 or command[index - 1] in " \t\n;&|()<>"):
+            end = re.compile(r"[\r\n]|$").search(command, index).start()  # type: ignore[union-attr]
+            # An interactive zsh and cmd.exe have no comments and would run this.
+            if re.search(r"['\"\\`$;&|<>(){}\r]|\s-", command[index:end + 1]):
+                doubt = doubt or "Comment with shell syntax"
+            index = end
+            continue
         match = SHELL_SEPARATOR.match(command, index)
         if match:
             segments.append("".join(current))
@@ -3134,7 +3225,7 @@ def _scan_shell(command: str) -> tuple[list[str], bool]:
         current.append(character)
         index += 1
     segments.append("".join(current))
-    return [segment.strip() for segment in segments if segment.strip()], quote is None
+    return [segment.strip() for segment in segments if segment.strip()], UNCLOSED_QUOTE if quote else doubt
 
 
 def split_shell_segments(command: str) -> list[str]:
@@ -3245,7 +3336,7 @@ def _inspect_command_safety(command: str, project: Path | None = None) -> dict[s
     """Classify a command; with a project, package scripts are read as well."""
     trimmed = command.strip()
     scripts = package_scripts(project) if project is not None else None
-    segments, balanced = _scan_shell(trimmed)
+    segments, doubt = _scan_shell(trimmed)
     if not segments:
         return {
             "command": trimmed,
@@ -3254,16 +3345,23 @@ def _inspect_command_safety(command: str, project: Path | None = None) -> dict[s
             "reasons": ["Empty command"],
             "segments": [],
         }
-    if not balanced:
+    if doubt == UNCLOSED_QUOTE:
         return {
             "command": trimmed,
             "tier": "requires-approval",
             "safe_to_auto_run": False,
-            "reasons": ["Unclosed quote"],
-            "segments": [{"command": trimmed, "tier": "requires-approval", "reasons": ["Unclosed quote"]}],
+            "reasons": [doubt],
+            "segments": [{"command": trimmed, "tier": "requires-approval", "reasons": [doubt]}],
         }
 
-    verdicts = [(segment, _classify_segment(segment, scripts, project)) for segment in segments]
+    verdicts = []
+    for segment in segments:
+        try:
+            verdicts.append((segment, _classify_segment(segment, scripts, project)))
+        except RecursionError:
+            verdicts.append((segment, {"tier": "requires-approval", "reasons": ["Nested too deeply to read"]}))
+    if doubt:
+        verdicts.append((trimmed, {"tier": "requires-approval", "reasons": [doubt]}))
     worst = max(verdicts, key=lambda item: TIER_ORDER[item[1]["tier"]])[1]["tier"]
 
     reasons: list[str] = []
@@ -3625,10 +3723,12 @@ def analyze_twin_synchronization(
     if all_repo_files is None:
         # Keep the library API usable with synthetic paths supplied by callers and
         # tests; CLI usage still inventories the real repository.
+        all_repo_files = list(changed_files)
         if project.is_dir():
-            all_repo_files, _ = repository_files(project)
-        else:
-            all_repo_files = list(changed_files)
+            try:
+                all_repo_files, _ = repository_files(project)
+            except MapError:
+                pass  # git is silent; `finish` reports that itself
 
     twins = detect_cross_platform_twins(all_repo_files)
     changed_set = {p.replace("\\", "/") for p in changed_files}
@@ -3936,6 +4036,8 @@ def bootstrap_workspace(
     listed = [project.relative_to(workspace).as_posix() for project in projects]
     path = project_write_path(workspace, WORKSPACE_RELATIVE_PATH)
     old_text = read_shared_text(path)
+    if old_text is not None:
+        old_text = old_text.replace("\r\n", "\n")
     # A file that cannot be merged stops here, before anything is written.
     actions = install_runtime_hooks(workspace, runtimes=runtimes, dry_run=True)
     if not dry_run:
@@ -3955,7 +4057,9 @@ def _write_text_if_changed(path: Path, new_text: str, old_text: str | None, dry_
         return "unchanged"
     if not dry_run:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(new_text, encoding="utf-8")
+        # Text from `read_shared_text` still has its own line endings.
+        with path.open("w", encoding="utf-8", newline=None if old_text is None else "") as target:
+            target.write(new_text)
     return "create" if old_text is None else "update"
 
 
@@ -3995,13 +4099,18 @@ def install_runtime_hooks(
 
 
 def read_shared_text(path: Path) -> str | None:
-    """A text file the project shares with Context Guardian; None without one."""
+    """A text file the project shares with Context Guardian, line endings as they are; None without one."""
     if not path.is_file():
         return None
     try:
-        return path.read_text(encoding="utf-8")
+        with path.open(encoding="utf-8", newline="") as source:
+            return source.read()
     except (OSError, ValueError) as exc:
         raise MapError(f"cannot read {path}: {_read_problem(exc)}") from exc
+
+
+def line_ending(text: str) -> str:
+    return "\r\n" if text.count("\r\n") * 2 > text.count("\n") else "\n"
 
 
 def split_managed_block(text: str, start: str, end: str, path: Path) -> tuple[str, str] | None:
@@ -4052,12 +4161,13 @@ def merge_codex_instructions(
     around = split_managed_block(text, AGENTS_START, AGENTS_END, agents_path)
     if only_existing and around is None:
         return {"target": "AGENTS.md", "change": "not-installed"}
-    block = codex_instruction_block()
+    end = line_ending(text)
+    block = codex_instruction_block().replace("\n", end)
     if around is not None:
         prefix, suffix = around
-        merged = (prefix.rstrip() + "\n\n" if prefix.strip() else "") + block + suffix
+        merged = (prefix.rstrip() + end * 2 if prefix.strip() else "") + block + suffix
     else:
-        merged = text.rstrip() + ("\n\n" if text.strip() else "") + block + "\n"
+        merged = text.rstrip() + (end * 2 if text.strip() else "") + block + end
     change = _write_text_if_changed(agents_path, merged, existing, dry_run)
     return {"target": "AGENTS.md", "runtime": "codex", "change": change}
 
@@ -4078,14 +4188,15 @@ def merge_gitignore(project: Path, *, dry_run: bool = False) -> dict[str, Any]:
     lines = {line.strip().lstrip("/") for line in outside.splitlines()}
     broad = {".app-context", ".app-context/", ".app-context/*", ".app-context/**"}
     needed = [] if lines & broad else [e for e in GITIGNORE_ENTRIES if e not in lines and e.rstrip("/") not in lines]
-    block = "\n".join([GITIGNORE_START, *needed, GITIGNORE_END]) if needed else ""
+    end = line_ending(text)
+    block = end.join([GITIGNORE_START, *needed, GITIGNORE_END]) if needed else ""
     if around is not None:
         if block:
             merged = prefix + block + suffix
         else:
-            merged = prefix.rstrip("\n") + ("\n" if prefix.strip() else "") + suffix.lstrip("\n")
+            merged = prefix.rstrip("\r\n") + (end if prefix.strip() else "") + suffix.lstrip("\r\n")
     elif block:
-        merged = text.rstrip("\n") + ("\n\n" if text.strip() else "") + block + "\n"
+        merged = text.rstrip("\r\n") + (end * 2 if text.strip() else "") + block + end
     else:
         merged = text
     if existing is None and not merged:
@@ -4488,7 +4599,10 @@ def _new_files_without_feature(
     known = {*committed, *(baseline or {}).get("untracked", []), *(baseline or {}).get("dirty_tracked", [])}
     if not unmapped - known:
         return {}
-    found = files_without_feature(repository_files(project)[0], profile, map_data)
+    try:
+        found = files_without_feature(repository_files(project)[0], profile, map_data)
+    except MapError:
+        return {}
     return {path: feature for path, feature in found.items() if path in unmapped - known}
 
 
@@ -4563,6 +4677,9 @@ def bootstrap_project(
 ) -> dict[str, Any]:
     """Onboard an application. `agents` limits the integration files, `dry_run` writes nothing."""
     project = project.expanduser().resolve()
+    if _is_home_or_above(project):
+        # `~/.claude/settings.json` is the user's own configuration: hooks there run in every project.
+        raise ProfileError(f"{project} is your home folder or contains it; go to the application's folder first")
     all_files, _ = repository_files(project)
     runtimes = [runtime for runtime in HOOK_RUNTIMES if not agents or runtime in agents]
     instructions = not agents or any(agent not in HOOK_RUNTIMES for agent in agents)
@@ -4766,7 +4883,14 @@ def upgrade_project(
         for feature in profile.get("features", []):
             referenced.extend(feature.get("references", []))
             referenced.extend(feature.get("invariants", []))
-        for ref in dict.fromkeys(referenced):
+        inside, outside = split_by_location(project, set(referenced))
+        for ref in outside:
+            findings.append({
+                "code": "reference-outside-project", "path": ref,
+                "action": "Agents are not told to read it. Move the file into the project and correct the path in "
+                          ".app-context/profile.json.",
+            })
+        for ref in inside:
             if not (project / ref).is_file():
                 findings.append({"code": "missing-reference-file", "path": ref})
 
@@ -4933,18 +5057,33 @@ def _import_target_exists(project: Path, importer: str, specifier: str) -> bool:
 def imports_of_deleted_files(
     project: Path, map_data: dict[str, Any], delta_files: list[str]
 ) -> list[dict[str, str]]:
-    """What `newly_broken_imports` finds, for a map that was only built after the change."""
+    """Imports that would lead to a file this change deleted, if it were still there.
+
+    `newly_broken_imports` compares two maps. It sees nothing when the map was built
+    after the change: in a fresh clone, by `build-map`, or by another session's `finish`.
+    """
     deleted = {path for path in delta_files if not (project / path).exists()}
     if not deleted:
         return []
-    files = deleted | {node["path"] for node in map_data["nodes"] if node.get("kind") == "file"}
+    files = ProjectFiles(deleted | {node["path"] for node in map_data["nodes"] if node.get("kind") == "file"})
     aliases = ImportAliases(project)
+    found: dict[tuple[str, str], int] = {}
+    for edge in map_data["edges"]:
+        if edge.get("kind") != "imports":
+            continue
+        importer, language = edge["path"], edge.get("language", "")
+        names = [] if edge.get("resolved") else [edge["specifier"]]
+        if language == "python":  # `from src.pay import core` finds the package without `core`
+            names += [name for name, _binding in _python_member_names(edge)]
+        for name in names:
+            if (importer, name) not in found and any(
+                target in deleted and _is_surely_local({"path": importer, "specifier": name, "to": f"file:{target}"})
+                for target in resolve_import_targets(importer, name, language, files, aliases)
+            ):
+                found[(importer, name)] = edge.get("line", 0)
     return [
-        {"file": importer, "import": specifier, "line": line}
-        for (importer, specifier), line in sorted(_unresolved_imports(map_data).items())
-        if deleted.intersection(resolve_import_targets(
-            importer, specifier, LANGUAGE_BY_SUFFIX.get(PurePosixPath(importer).suffix.lower(), ""), files, aliases
-        )) and _import_is_broken(project, importer, specifier, line)
+        {"file": importer, "import": name, "line": line}
+        for (importer, name), line in sorted(found.items()) if _import_is_broken(project, importer, name, line)
     ]
 
 
@@ -5891,14 +6030,12 @@ def finish_run(
             removed = previous_map_slice(before, after, delta_files)
             for key in ("nodes", "edges"):
                 carryover[key] = carryover[key] + [x for x in removed[key] if x not in carryover[key]]
+        found = newly_broken_imports(project, before, after, delta_files) if before is not None else []
         known = {(item["file"], item["import"]) for item in carryover["broken_imports"]}
-        carryover["broken_imports"] += [
-            item for item in (
-                newly_broken_imports(project, before, after, delta_files) if before is not None
-                else imports_of_deleted_files(project, after, delta_files)
-            )
-            if (item["file"], item["import"]) not in known
-        ]
+        for item in found + imports_of_deleted_files(project, after, delta_files):
+            if (item["file"], item["import"]) not in known:
+                known.add((item["file"], item["import"]))
+                carryover["broken_imports"].append(item)
 
     issues, coverage_gaps, report = evaluate_issues(
         project, delta_files, map_path=map_path, validation_level=validation_level,
@@ -6612,8 +6749,6 @@ def _project_here(command: str) -> Path:
     """The application a command without `--project` is about."""
     here = Path.cwd().resolve()
     if command == "bootstrap":
-        if _is_home_or_above(here):
-            raise ProfileError(f"{here} is your home folder or contains it; go to the application's folder first")
         return here
     return next((folder for folder in (here, *here.parents) if (folder / PROFILE_RELATIVE_PATH).is_file()), here)
 

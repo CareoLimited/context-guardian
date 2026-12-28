@@ -56,9 +56,9 @@ Each feature requires:
   matches `/`, and `**/` also stands for no folder: `**/*.ts` covers `App.ts`;
 - `references`: focused Markdown files an agent reads when the feature is selected.
 
-Paths in `references`, `invariants` and `global_invariants` must stay inside the project: a
-path that starts with `../`, `/`, `~`, `$` or a drive letter makes the profile invalid. A file
-that is a link out of the project is left out of `read` and listed in `read_outside_project`.
+Paths in `references`, `invariants` and `global_invariants` belong inside the project. A path
+that starts with `../`, `/`, `~`, `$` or a drive letter, or a file that is a link out of the
+project, is left out of `read` and listed in `read_outside_project`; `upgrade` names the paths.
 
 Optional feature fields:
 

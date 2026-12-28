@@ -202,6 +202,35 @@ class CliTests(unittest.TestCase):
             self.assertEqual(removed.returncode, 0, removed.stderr)
             self.assertFalse(entry.exists())
 
+    def test_bootstrap_refuses_the_home_folder_however_it_is_named(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve() / "home"
+            home.mkdir()
+            for arguments, folder in ((["--project", "."], home), ([], home), (["--project", str(home)], Path(directory)),
+                                      (["--project", str(home.parent), "--dry-run"], Path(directory))):
+                proc = run_cli(home, "bootstrap", *arguments, cwd=folder)
+                self.assertNotEqual(proc.returncode, 0, arguments)
+                self.assertIn("home folder", proc.stdout + proc.stderr)
+                self.assertEqual(os.listdir(home), [])
+
+    def test_line_endings_of_shared_files_stay_as_they_are(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve()
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            before = {"AGENTS.md": b"# Rules\r\n\r\nBe kind.\r\n", ".gitignore": b"node_modules/\r\n*.log\r\n"}
+            for name, content in before.items():
+                (project / name).write_bytes(content)
+            context_guard.bootstrap_project(project)
+            for name, content in before.items():
+                merged = (project / name).read_bytes()
+                self.assertTrue(merged.startswith(content), name)
+                self.assertEqual(merged.count(b"\n"), merged.count(b"\r\n"), name)
+            again = context_guard.upgrade_project(project)["actions"]
+            self.assertEqual({a["change"] for a in again if a["target"] in before}, {"unchanged"})
+            installer.apply_project_removal(project, installer.plan_project_removal(project))
+            for name, content in before.items():
+                self.assertEqual((project / name).read_bytes(), content, name)
+
     def test_doctor_reports_agents_and_project_state(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory) / "home"

@@ -48,7 +48,7 @@ context-guardian bootstrap --workspace <parent-folder> [--dry-run] [--agent <nam
 
 It searches three levels deep, writes `.claude/settings.json`, `.gemini/settings.json` and
 `.context-guardian-workspace.json`, and is repeated after an application is added.
-The home folder and the folders above it are refused: `~/.claude/settings.json` applies to every project.
+The home folder and the folders above it are refused, here and as an application: `~/.claude/settings.json` applies to every project.
 `doctor` checks a workspace too, and reports hooks that never started a task.
 `context-guardian uninstall --project <parent-folder>` removes the three files again.
 

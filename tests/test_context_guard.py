@@ -2014,6 +2014,34 @@ class MapAutoRefreshTests(unittest.TestCase):
                     self.assertIn(imported, broken[0]["message"])
                     self.assertNotIn("gone_long_ago", broken[0]["message"])
 
+    def test_the_session_that_deleted_a_file_hears_of_it_after_the_map_moved_on(self) -> None:
+        def another_session(project: Path) -> None:
+            _write(project, {"src/checkout/tax.ts": "export const tax = 1;\n"})
+            self.assertIn("broken-import", _codes(context_guard.finish_run(project, other)))
+
+        def build_map(project: Path) -> None:
+            context_guard.write_application_map(project, context_guard.build_application_map(project))
+
+        for between in (another_session, build_map):
+            with self.subTest(between=between.__name__), tempfile.TemporaryDirectory() as directory:
+                project = _shop(directory)
+                _write(project, {"src/api/__init__.py": "", "src/api/core.py": "A = 1\n",
+                                 "src/profile/view.py": "from src.api import core\n"})
+                _git(project, "add", ".")
+                _git(project, "commit", "-qm", "next")
+                build_map(project)
+                run_id = context_guard.begin_run(project, session_id="mine")["run_id"]
+                other = context_guard.begin_run(project, session_id="other")["run_id"]
+                (project / "src/checkout/pay.ts").unlink()
+                (project / "src/api/core.py").unlink()
+                between(project)
+                for _ in range(2):
+                    finish = context_guard.finish_run(project, run_id)
+                    broken = [issue["message"] for issue in finish["issues"] if issue["code"] == "broken-import"]
+                    self.assertEqual(len(broken), 1)
+                    self.assertEqual(broken[0].count("../checkout/pay"), 1)
+                    self.assertEqual(broken[0].count("src.api.core"), 1)
+
     def test_rejects_non_boolean_auto_refresh(self) -> None:
         profile = valid_profile()
         profile["map"] = {"auto_refresh": "yes"}
@@ -3390,7 +3418,27 @@ class CheckerOptionTests(unittest.TestCase):
             "npm test -- --basetemp=src",
             "npm test -- --outputFile=src/a.js",
             "PATH=./evil:$PATH pytest",
+            "PATH=evil pytest",
+            "PATH+=:/evil/pytest pytest",
+            "A[0]=x/pytest pytest",
+            "JAVA_HOME=evil ./gradlew test",
+            "GRADLE_USER_HOME=evil ./gradlew test",
+            "CC=./evil cargo test",
+            "DEVELOPER_DIR=evil swift test",
+            "YARN_YARN_PATH=./evil.js yarn test",
+            "RUFF_OUTPUT_FILE=src/a.py ruff check .",
+            "PYTHONPATH=/tmp/evil pytest",
+            "PYTHONPATH=../evil pytest",
             "NODE_OPTIONS=--require=./evil.js jest",
+            "NODE_OPTIONS='--max-old-space-size=4096 -r ./evil.js' jest",
+            "RUSTFLAGS=-Clinker=./evil cargo test",
+            "npm test --workspace=x",
+            "npm test --workspace x",
+            "npm test -w x",
+            "npm test -ws",
+            "npm test --workspaces",
+            "npm test --worksp=x",
+            "npm run lint -w x -- --quiet",
             "bun test -u",
             "semgrep ci",
             "mocha init src",
@@ -3422,6 +3470,14 @@ class CheckerOptionTests(unittest.TestCase):
             'npm test -- -t "logs in"',
             "CI=1 npm test",
             "NODE_OPTIONS=--max-old-space-size=4096 jest",
+            "CI=1 FORCE_COLOR=0 TZ=UTC EXPO_PUBLIC_API=x npm test",
+            "PYTHONPATH=src pytest",
+            "RUSTFLAGS='-D warnings' cargo test",
+            "NODE_OPTIONS='--max-old-space-size=4096 --no-warnings' jest",
+            "npm test -- --workspace=x",
+            "pytest # run every test",
+            "pytest tests#1",
+            "pytest -k 'price$ (a, b) {c,d} # x'",
             "NODE_OPTIONS=--experimental-vm-modules jest",
             "vitest run --coverage",
             "vitest run src/a.test.ts --reporter=verbose",
@@ -3558,6 +3614,106 @@ class CheckerOptionTests(unittest.TestCase):
             _write(project, {"node_modules/.bin/tsc": ""})
             self.assertEqual(self._tier("npx tsc --noEmit", project), "safe")
             self.assertEqual(self._tier("npx jest", project), "requires-approval")
+
+
+class HiddenShellTests(unittest.TestCase):
+    """What a shell runs and a quick reading of the command does not show."""
+
+    def test_a_comment_hides_nothing_after_it(self) -> None:
+        for command in ("pytest # '\nrm -rf src #'", 'pytest # "\nrm -rf src #"', "pytest\t# it's\nrm -rf src # it's",
+                        "pytest;# '\nrm -rf src #'"):
+            with self.subTest(command=command):
+                verdict = context_guard.inspect_command_safety(command)
+                self.assertEqual(verdict["tier"], "requires-approval")
+                self.assertIn("rm -rf src", [segment["command"] for segment in verdict["segments"]])
+        self.assertEqual(context_guard.inspect_command_safety("pytest # '\ngit push #'")["tier"], "disallowed")
+
+    def test_text_that_shells_read_differently_needs_approval(self) -> None:
+        for command in (
+            "pytest tests$IFS--basetemp=src",
+            "pytest tests${IFS}--basetemp=src",
+            "pytest tests$'x' ",
+            "pytest -k 'a\nrm -rf src'",
+            "pytest # x; rm -rf src",  # an interactive zsh has no comments
+            "pytest # --basetemp=src",
+            "pytest *(e:'rm -rf src':)",
+            "pytest () rm -rf src; pytest",
+            "pytest >| pytest",
+            "pytest >& pytest",
+            "pytest <<pytest\npytest",
+            "pytest {,x}--basetemp=src",
+            "pytest ''{,x}--basetemp=src",
+            "pytest -{-basetemp=src,q}",
+            "pytest \\\n--basetemp=src",
+            "pytest $'--basetemp=src'",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(context_guard.inspect_command_safety(command)["tier"], "requires-approval")
+
+    def test_in_a_package_script_too(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            for script, tier in (("jest # '\nrimraf src #'", "requires-approval"), ("jest -t 'a\nb'", "requires-approval"),
+                                 ("jest # all of them", "safe"), ("jest > /dev/null 2>&1", "safe"),
+                                 ("jest > /dev/null/../src", "requires-approval")):
+                _write(Path(directory), {"package.json": json.dumps({"scripts": {"test": script}})})
+                with self.subTest(script=script):
+                    self.assertEqual(context_guard.command_safety("npm test", None, Path(directory))["tier"], tier)
+
+    def test_deep_nesting_gets_an_answer(self) -> None:
+        for command in ("yarn " * 3000 + "test", "npx " * 3000 + "jest", "sudo " * 3000 + "npm publish"):
+            self.assertNotEqual(context_guard.inspect_command_safety(command)["tier"], "safe")
+
+
+class SilentGitTests(unittest.TestCase):
+    def test_git_that_never_answers_ends_in_an_error_before_the_hook_does(self) -> None:
+        self.assertLess(context_guard.GIT_TIMEOUT_SECONDS * 3, context_guard.CLAUDE_HOOK_TIMEOUT_SECONDS)
+        if os.name == "nt":
+            self.skipTest("needs a shell script in place of git")
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as programs:
+            project = _shop(directory)
+            (project / context_guard.MAP_RELATIVE_PATH).unlink()
+            run_id = context_guard.begin_run(project)["run_id"]
+            _write(project, {"src/checkout/pay.ts": "b\n"})
+            silent = Path(programs) / "git"
+            silent.write_text("#!/bin/sh\nexec /bin/sleep 30\n", encoding="utf-8")
+            silent.chmod(0o755)
+            started = time.monotonic()
+            with mock.patch.dict(os.environ, {"PATH": programs}), \
+                    mock.patch.object(context_guard, "GIT_TIMEOUT_SECONDS", 0.5):
+                finish = context_guard.finish_run(project, run_id)
+                with self.assertRaisesRegex(context_guard.MapError, "did not answer"):
+                    context_guard.repository_files(project)  # ignored files would count as the project's own
+            self.assertLess(time.monotonic() - started, 5)
+            self.assertEqual((finish["decision"], finish["run_status"]), ("error", "UNVERIFIED"))
+            self.assertIn("did not answer", finish["unverified"])
+            with mock.patch.object(context_guard, "GIT_PAUSE_SECONDS", 0):
+                self.assertEqual(context_guard.finish_run(project, run_id)["decision"], "allow")
+
+
+class ImportIndexTests(unittest.TestCase):
+    def test_a_long_import_list_does_not_read_the_file_list_once_per_name(self) -> None:
+        class Counted(set):  # type: ignore[type-arg]
+            reads = 0
+
+            def __iter__(self):  # type: ignore[no-untyped-def]
+                Counted.reads += 1
+                return super().__iter__()
+
+        for language, ending in (("python", "py"), ("kotlin", "kt")):
+            files = Counted({f"lib/shop/part{i}.{ending}" for i in range(50)} | {"lib/shop/__init__.py", "lib/other/part1.txt"})
+            edges = [{"kind": "imports", "path": f"app/main.{ending}", "specifier": f"shop.part{i}", "line": i,
+                      "language": language, "bindings": [{"imported": f"name{j}", "local": f"name{j}"} for j in range(20)]}
+                     for i in range(50)]
+            Counted.reads = 0
+            resolved, _gaps = context_guard.resolve_import_edges(edges, files)
+            self.assertEqual([edge["to"] for edge in resolved], [f"file:lib/shop/part{i}.{ending}" for i in range(50)])
+            self.assertLessEqual(Counted.reads, 2)
+
+    def test_the_index_finds_what_the_whole_list_does(self) -> None:
+        files = {"a/src/pay/core.py", "a/src/pay/__init__.py", "b/pay.py", "one/x.py", "two/x.py"}
+        for specifier, expected in (("src.pay.core", ["a/src/pay/core.py"]), ("src.pay", ["a/src/pay/__init__.py"]),
+                                    ("x", []), ("b.pay", ["b/pay.py"]), ("core", ["a/src/pay/core.py"]), ("gone", [])):
+            self.assertEqual(context_guard.resolve_import_targets("m.py", specifier, "python", files), expected, specifier)
 
 
 class UnknownChangesTests(unittest.TestCase):
@@ -3749,17 +3905,38 @@ class SharedFolderTests(unittest.TestCase):
 
 
 class ProfilePathTests(unittest.TestCase):
-    def test_references_outside_the_project_are_refused(self) -> None:
+    def test_references_outside_the_project_are_not_handed_to_the_agent(self) -> None:
+        # Profiles of earlier versions may have them, so the profile stays valid.
         for path in ("../../../../.ssh/id_rsa", "docs/../../secret.md", "/etc/passwd", "~/.ssh/id_rsa", "$HOME/.netrc",
                      "C:\\Users\\x\\key", "..\\key"):
             for place in ("global_invariants", "references", "invariants"):
                 profile = _shop_profile()
                 (profile if place == "global_invariants" else profile["features"][0])[place] = [path]
-                with self.subTest(path=path, place=place), self.assertRaises(context_guard.ProfileError):
+                with self.subTest(path=path, place=place), tempfile.TemporaryDirectory() as directory:
+                    project = Path(directory).resolve()
                     context_guard.validate_profile(profile)
-        profile = _shop_profile()
-        profile["global_invariants"] = ["./docs/rules.md", "docs/a/../rules.md", ".app-context/invariants/~old.md"]
-        context_guard.validate_profile(profile)
+                    for report in (context_guard.compact_report(project, profile, ["src/checkout/pay.ts"]),
+                                   context_guard.route_task_intent(project, profile, "checkout total")):
+                        self.assertNotIn(path, report["read"])
+                        self.assertEqual(report["read_outside_project"], [path])
+                    self.assertNotIn(context_guard._normalized_path(path), context_guard._profile_context_paths(profile))
+        inside = {"./docs/rules.md", "docs/a/../rules.md", ".app-context/invariants/~old.md"}
+        self.assertEqual(context_guard.split_by_location(Path(directory), inside), (sorted(inside), []))
+
+    def test_upgrade_keeps_a_profile_with_a_note_beside_the_project_and_says_so(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "shop").mkdir()
+            project = _shop(str(Path(directory) / "shop"))
+            profile = _shop_profile()
+            profile["features"][0]["references"].append("../shared/checkout.md")
+            _write(project, {".app-context/profile.json": json.dumps(profile)})
+            findings = context_guard.upgrade_project(project)["findings"]
+            self.assertEqual([(f["code"], f.get("path")) for f in findings if "profile" in f["code"] or "reference" in f["code"]],
+                             [("reference-outside-project", "../shared/checkout.md")])
+            _git(project, "commit", "-qam", "note")
+            run_id = context_guard.begin_run(project)["run_id"]
+            _write(project, {"src/checkout/pay.ts": "export function saveCard() { return 1; }\n"})
+            self.assertEqual(context_guard.finish_run(project, run_id)["decision"], "allow")
 
     @unittest.skipUnless(SYMLINKS, "symlinks are not available to this user")
     def test_a_link_out_of_the_project_is_not_handed_to_the_agent(self) -> None:

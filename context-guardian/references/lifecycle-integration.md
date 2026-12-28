@@ -158,7 +158,7 @@ share the working tree: a run sees every change made since its start, whoever ma
 
 The prompt is not stored.
 
-If git does not answer (no repository, a broken one, or no git), the baseline records the reason
+If git does not answer (no repository, a broken one, no git, or silence for 15 seconds), the baseline records the reason
 in `git_error` and `begin` returns a `warning`. Before the first commit, every staged file
 counts as changed.
 
@@ -282,13 +282,16 @@ Commands are classified into three deterministic safety tiers:
   `prettier --write`, `eslint -o`), downloads code (`npx tsc`, `npx --yes`) or runs another program
   (`go test -exec`, `gradle --init-script`); and anything the classifier will not interpret:
   command and process substitution (`$(...)`, `<(...)`), redirection, backslash escapes, control
-  characters, unclosed quotes, and variables that change what a tool runs (`PATH=`, `PYTEST_ADDOPTS=`);
+  characters, unclosed quotes or a line break inside quotes, shell variables (`tests$X`), parentheses,
+  here-documents, comments with shell syntax in them; a variable in front that is not known to be
+  harmless (`CI=1` is, `PATH=`, `JAVA_HOME=` and `PYTEST_ADDOPTS=` are not); and npm's `--workspace`,
+  whose script is in another package.json;
 - `disallowed`: Destructive operations (`rm -rf /`, `rm -r -f ~`, `mkfs`), package publishing (`npm publish`, `cargo publish`), remote repository pushes (`git push`, also `git -C . push`), known deployments (`eas update`, `firebase deploy`, `vercel deploy`, `gh release create`; the list is `PUBLISHING_COMMANDS`), also behind `npx`, `yarn`, `sudo` or `sh -c`, or credential overwrites. The word has to be the subcommand: `npm test -- publish` runs a test. A deployment command that is not on the list needs approval like any unknown command.
 
 The tiers are advice for the agent and a condition for `trust`. Context Guardian does not run validation commands and cannot stop one.
 
 Every command is split on `;`, `&&`, `||`, `|`, `|&`, `&`, newlines and carriage returns,
-reading quotes as a POSIX shell does, and the most severe segment decides the tier.
+reading quotes and comments as a POSIX shell does, and the most severe segment decides the tier.
 
 When a profile declares disallowed commands, `finish` flags a `disallowed-validation-command` issue.
 

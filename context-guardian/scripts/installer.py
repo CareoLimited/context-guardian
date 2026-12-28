@@ -240,11 +240,12 @@ def _strip_block(text: str, start: str, end: str, path: Path) -> str | None:
     if around is None:
         return None
     prefix, suffix = around
-    joined = prefix.rstrip("\n")
-    rest = suffix.lstrip("\n")
+    joined = prefix.rstrip("\r\n")
+    rest = suffix.lstrip("\r\n")
+    ending = context_guard.line_ending(text)
     if joined and rest:
-        return joined + "\n\n" + rest
-    return (joined + "\n" if joined else "") + rest
+        return joined + ending * 2 + rest
+    return (joined + ending if joined else "") + rest
 
 
 RECORD_FILES = ("run-*.json", "session_*.json", "notes_session_*.json", ".*.tmp")
@@ -344,7 +345,8 @@ def apply_project_removal(project: Path, plan: list[dict[str, Any]]) -> None:
         elif isinstance(step["_content"], dict):
             context_guard._write_json_atomic(path, step["_content"])
         else:
-            path.write_text(step["_content"], encoding="utf-8")
+            with path.open("w", encoding="utf-8", newline="") as target:  # line endings as they were read
+                target.write(step["_content"])
 
 
 # ---------------------------------------------------------------------------
