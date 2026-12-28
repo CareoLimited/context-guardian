@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import ast
-import functools
 import hashlib
 import fnmatch
 import functools
@@ -355,14 +354,26 @@ def validate_profile(profile: dict[str, Any]) -> None:
                 require_string_list(commands[cmd_type], f"commands.{cmd_type}")
 
 
+def _read_problem(exc: Exception) -> str:
+    """Why a file could not be read, in words that say what to repair."""
+    if isinstance(exc, UnicodeDecodeError):
+        return "it is not saved as UTF-8 text"
+    if isinstance(exc, json.JSONDecodeError):
+        return f"it is not plain JSON (comments and trailing commas are not allowed): {exc}"
+    return str(exc)
+
+
 def load_profile(project: Path) -> dict[str, Any]:
     profile_path = project / PROFILE_RELATIVE_PATH
     if not profile_path.is_file():
-        raise ProfileError(f"profile not found: {profile_path}")
+        raise ProfileError(
+            f"profile not found: {profile_path}. To set this application up, run: "
+            f"{engine_command('bootstrap', project)}"
+        )
     try:
         value = json.loads(profile_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ProfileError(f"cannot read profile: {exc}") from exc
+    except (OSError, ValueError) as exc:
+        raise ProfileError(f"cannot read profile {profile_path}: {_read_problem(exc)}") from exc
     if not isinstance(value, dict):
         raise ProfileError("profile root must be a JSON object")
     validate_profile(value)
@@ -380,6 +391,8 @@ def _git_lines(project: Path, args: list[str]) -> list[str]:
             encoding="utf-8",
             errors="replace",
         )
+    except FileNotFoundError as exc:
+        raise GitError("git was not found. Install it, or add its folder to PATH, then run this again") from exc
     except OSError as exc:
         raise GitError(f"git could not be started: {exc}") from exc
     if process.returncode != 0:
@@ -431,6 +444,9 @@ def _committed_files(project: Path, commit: str) -> dict[str, str] | None:
     return {path: details.split()[2] for details, _tab, path in (e.partition("\t") for e in entries)} or None
 
 
+PROTECTED_PARTS_VARIABLE = "CONTEXT_GUARD_PROTECTED_COMPONENT_SUBSTRINGS"
+
+
 @functools.lru_cache(maxsize=8)
 def _protected_tokens(value: str) -> tuple[str, ...]:
     try:
@@ -439,15 +455,21 @@ def _protected_tokens(value: str) -> tuple[str, ...]:
         tokens = None
     if not isinstance(tokens, list) or any(not isinstance(x, str) or not x for x in tokens):
         raise MapError(
-            "CONTEXT_GUARD_PROTECTED_COMPONENT_SUBSTRINGS must be a JSON list of non-empty strings"
+            f"the environment variable {PROTECTED_PARTS_VARIABLE} must be a JSON list of "
+            'non-empty strings, for example ["private"]; correct or unset it'
         )
     return tuple(token.casefold() for token in tokens)
 
 
+def protected_name_parts() -> tuple[str, ...]:
+    """Texts that keep a file or folder out of every scan (see profile-schema.md)."""
+    return _protected_tokens(os.environ.get(PROTECTED_PARTS_VARIABLE, "[]"))
+
+
 def _protected_path(path: str | Path) -> bool:
-    """One lexical discovery rule; project tokens are supplied by its wrapper."""
+    """One lexical discovery rule for every file the engine looks at."""
     parts = Path(str(path).replace("\\", "/")).parts
-    tokens = _protected_tokens(os.environ.get("CONTEXT_GUARD_PROTECTED_COMPONENT_SUBSTRINGS", "[]"))
+    tokens = protected_name_parts()
     return any(part.casefold() == ".app-context" or
                any(token in part.casefold() for token in tokens) for part in parts)
 
@@ -1629,11 +1651,16 @@ def write_application_map(
 def load_application_map(project: Path, source: Path) -> dict[str, Any]:
     map_path = _inside_project(project, source)
     if not map_path.is_file():
-        raise MapError(f"application map not found: {map_path}")
+        raise MapError(
+            f"application map not found: {map_path}. To build it, run: {engine_command('build-map', project)}"
+        )
     try:
         data = json.loads(map_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise MapError(f"cannot read application map: {exc}") from exc
+    except (OSError, ValueError) as exc:
+        raise MapError(
+            f"cannot read application map: {_read_problem(exc)}. To rebuild it, run: "
+            f"{engine_command('build-map', project)}"
+        ) from exc
     if not isinstance(data, dict) or data.get("schema_version") != MAP_SCHEMA_VERSION:
         raise MapError(f"application map schema_version must be {MAP_SCHEMA_VERSION}")
     if not isinstance(data.get("nodes"), list) or not isinstance(data.get("edges"), list):
@@ -3695,8 +3722,8 @@ def _load_settings_object(path: Path) -> dict[str, Any]:
         return {}
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise MapError(f"cannot safely merge runtime settings {path}: {exc}") from exc
+    except (OSError, ValueError) as exc:
+        raise MapError(f"cannot safely merge runtime settings {path}: {_read_problem(exc)}") from exc
     if not isinstance(value, dict):
         raise MapError(f"runtime settings must contain a JSON object: {path}")
     return value
@@ -3721,6 +3748,20 @@ GITIGNORE_ENTRIES = (
 )
 AGENTS_START = "<!-- context-guardian:start -->"
 AGENTS_END = "<!-- context-guardian:end -->"
+
+
+# The names `--agent` takes in `bootstrap` and `install`, and what people call them.
+AGENT_IDS = ("claude-code", "gemini-cli", "cursor", "github-copilot", "agents")
+AGENT_ALIASES = {
+    "claude": "claude-code", "gemini": "gemini-cli", "copilot": "github-copilot",
+    **dict.fromkeys(("codex", "cline", "opencode", "zed", "warp", "amp"), "agents"),
+}
+HOOK_RUNTIMES = ("claude-code", "gemini-cli")
+
+
+def agent_id(value: str) -> str:
+    name = value.strip().lower()
+    return AGENT_ALIASES.get(name, name)
 
 
 def hook_command(runtime: str, event: str) -> str:
@@ -3874,9 +3915,14 @@ def _is_home_or_above(folder: Path) -> bool:
         return False
 
 
-def bootstrap_workspace(workspace: Path) -> dict[str, Any]:
+def bootstrap_workspace(
+    workspace: Path, *, agents: list[str] | None = None, dry_run: bool = False
+) -> dict[str, Any]:
     """Install hooks in a folder above onboarded applications. Safe to repeat."""
     workspace = workspace.expanduser().resolve()
+    runtimes = [runtime for runtime in HOOK_RUNTIMES if not agents or runtime in agents]
+    if not runtimes:
+        raise ProfileError(f"a workspace has hooks only for {' and '.join(HOOK_RUNTIMES)}")
     if _is_home_or_above(workspace):
         # `~/.claude/settings.json` is the user's own configuration: hooks there run in every project.
         raise ProfileError(f"{workspace} is your home folder or contains it; choose the folder that holds the applications")
@@ -3888,15 +3934,20 @@ def bootstrap_workspace(workspace: Path) -> dict[str, Any]:
             f"no onboarded application below {workspace}; run `{CLI_COMMAND} bootstrap --project <application>` first"
         )
     listed = [project.relative_to(workspace).as_posix() for project in projects]
-    actions = install_runtime_hooks(workspace)
     path = project_write_path(workspace, WORKSPACE_RELATIVE_PATH)
-    old_text = path.read_text(encoding="utf-8") if path.is_file() else None
+    old_text = read_shared_text(path)
+    # A file that cannot be merged stops here, before anything is written.
+    actions = install_runtime_hooks(workspace, runtimes=runtimes, dry_run=True)
+    if not dry_run:
+        actions = install_runtime_hooks(workspace, runtimes=runtimes)
     new_text = json.dumps({"schema_version": 1, "projects": listed}, ensure_ascii=False, indent=2) + "\n"
     actions.append({
         "target": str(WORKSPACE_RELATIVE_PATH),
-        "change": _write_text_if_changed(path, new_text, old_text, False),
+        "change": _write_text_if_changed(path, new_text, old_text, dry_run),
     })
-    return {"status": "ok", "workspace": str(workspace), "projects": listed, "actions": actions}
+    return {
+        "status": "ok", "workspace": str(workspace), "dry_run": dry_run, "projects": listed, "actions": actions,
+    }
 
 
 def _write_text_if_changed(path: Path, new_text: str, old_text: str | None, dry_run: bool) -> str:
@@ -3913,12 +3964,15 @@ def install_runtime_hooks(
     *,
     only_existing: bool = False,
     dry_run: bool = False,
+    runtimes: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     actions: list[dict[str, Any]] = []
     for spec in _hook_specs():
+        if runtimes is not None and spec["runtime"] not in runtimes:
+            continue
         settings_path = project_write_path(project, spec["path"])
-        old_text = settings_path.read_text(encoding="utf-8") if settings_path.is_file() else None
         settings = _load_settings_object(settings_path)
+        old_text = settings_path.read_text(encoding="utf-8") if settings_path.is_file() else None
         if only_existing and not _settings_has_managed_hooks(settings):
             actions.append({"target": str(spec["path"]), "change": "not-installed"})
             continue
@@ -3938,6 +3992,30 @@ def install_runtime_hooks(
             change = "unchanged" if new_text == old_text else ("create" if old_text is None else "update")
         actions.append({"target": str(spec["path"]), "runtime": spec["runtime"], "change": change})
     return actions
+
+
+def read_shared_text(path: Path) -> str | None:
+    """A text file the project shares with Context Guardian; None without one."""
+    if not path.is_file():
+        return None
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        raise MapError(f"cannot read {path}: {_read_problem(exc)}") from exc
+
+
+def split_managed_block(text: str, start: str, end: str, path: Path) -> tuple[str, str] | None:
+    """The text before and after the managed block; None without a block."""
+    if start not in text and end not in text:
+        return None
+    prefix, _, remainder = text.partition(start)
+    _, closed, suffix = remainder.partition(end)
+    if not closed:
+        raise MapError(
+            f"the Context Guardian block in {path} is damaged: it must begin with `{start}` and end with "
+            f"`{end}`. Repair or delete the block, then run the command again"
+        )
+    return prefix, suffix
 
 
 def codex_instruction_block() -> str:
@@ -3969,16 +4047,14 @@ def merge_codex_instructions(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     agents_path = project_write_path(project, Path("AGENTS.md"))
-    existing = agents_path.read_text(encoding="utf-8") if agents_path.is_file() else None
+    existing = read_shared_text(agents_path)
     text = existing or ""
-    if (AGENTS_START in text) != (AGENTS_END in text):
-        raise MapError(f"cannot safely merge incomplete Context Guardian block: {agents_path}")
-    if only_existing and AGENTS_START not in text:
+    around = split_managed_block(text, AGENTS_START, AGENTS_END, agents_path)
+    if only_existing and around is None:
         return {"target": "AGENTS.md", "change": "not-installed"}
     block = codex_instruction_block()
-    if AGENTS_START in text:
-        prefix, remainder = text.split(AGENTS_START, 1)
-        _, suffix = remainder.split(AGENTS_END, 1)
+    if around is not None:
+        prefix, suffix = around
         merged = (prefix.rstrip() + "\n\n" if prefix.strip() else "") + block + suffix
     else:
         merged = text.rstrip() + ("\n\n" if text.strip() else "") + block + "\n"
@@ -3994,21 +4070,16 @@ def merge_gitignore(project: Path, *, dry_run: bool = False) -> dict[str, Any]:
     is missing and disappears when nothing is.
     """
     path = project_write_path(project, Path(".gitignore"))
-    existing = path.read_text(encoding="utf-8") if path.is_file() else None
+    existing = read_shared_text(path)
     text = existing or ""
-    if (GITIGNORE_START in text) != (GITIGNORE_END in text):
-        raise MapError(f"cannot safely merge incomplete Context Guardian block: {path}")
-    if GITIGNORE_START in text:
-        prefix, remainder = text.split(GITIGNORE_START, 1)
-        _, suffix = remainder.split(GITIGNORE_END, 1)
-        outside = prefix + suffix
-    else:
-        prefix, suffix, outside = text, "", text
+    around = split_managed_block(text, GITIGNORE_START, GITIGNORE_END, path)
+    prefix, suffix = around or (text, "")
+    outside = prefix + suffix
     lines = {line.strip().lstrip("/") for line in outside.splitlines()}
     broad = {".app-context", ".app-context/", ".app-context/*", ".app-context/**"}
     needed = [] if lines & broad else [e for e in GITIGNORE_ENTRIES if e not in lines and e.rstrip("/") not in lines]
     block = "\n".join([GITIGNORE_START, *needed, GITIGNORE_END]) if needed else ""
-    if GITIGNORE_START in text:
+    if around is not None:
         if block:
             merged = prefix + block + suffix
         else:
@@ -4447,15 +4518,65 @@ def _coverage_notes(all_files: list[str], coverage: dict[str, Any]) -> list[str]
     return notes
 
 
+# What bootstrap leaves in a rule file until a person writes the real rule.
+RULE_TODO = "TODO (Context Guardian):"
+# The filler earlier versions wrote there instead.
+GENERIC_RULE_LINES = {
+    "1. Maintain backwards-compatible data models and serialization.",
+    "2. Ensure all external API and state mutations are validated and error-handled.",
+    "3. Keep automated test suites passing before finishing tasks.",
+    "- Keep feature contracts clean and modular.",
+}
+
+
+def _rule_todo(example: str) -> str:
+    return (
+        f"{RULE_TODO} no rule is written here yet. Replace this line with one or two rules "
+        f'that no change may break, for example "{example}"\n'
+    )
+
+
+def unwritten_rule_files(project: Path, profile: dict[str, Any]) -> list[str]:
+    """Rule files and feature notes that still say nothing about this application."""
+    unwritten = []
+    for relative in sorted(_profile_context_paths(profile)):
+        path = project / relative
+        if not path.is_file():
+            continue
+        lines = (line.strip() for line in path.read_text(encoding="utf-8", errors="replace").splitlines())
+        if all(
+            not line or line in GENERIC_RULE_LINES or line.startswith(("#", "Scope: `", RULE_TODO))
+            for line in lines
+        ):
+            unwritten.append(relative)
+    return unwritten
+
+
 def bootstrap_project(
     project: Path,
     *,
     app_id: str | None = None,
     display_name: str | None = None,
     setup_hooks: bool = True,
+    agents: list[str] | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
+    """Onboard an application. `agents` limits the integration files, `dry_run` writes nothing."""
     project = project.expanduser().resolve()
     all_files, _ = repository_files(project)
+    runtimes = [runtime for runtime in HOOK_RUNTIMES if not agents or runtime in agents]
+    instructions = not agents or any(agent not in HOOK_RUNTIMES for agent in agents)
+
+    def integrate(dry_run: bool) -> list[dict[str, Any]]:
+        done = [merge_gitignore(project, dry_run=dry_run)]
+        if setup_hooks:
+            done.extend(install_runtime_hooks(project, runtimes=runtimes, dry_run=dry_run))
+            if instructions:
+                done.append(merge_codex_instructions(project, dry_run=dry_run))
+        return done
+
+    # A file that cannot be merged stops here, before anything is written.
+    actions = integrate(True)
 
     detected_stacks, quick_commands, full_commands, notes = _detect_validation_commands(project, all_files)
 
@@ -4466,15 +4587,10 @@ def bootstrap_project(
 
     features = detect_features(all_files)
 
-    app_context_dir = project_write_path(project, Path(".app-context"))
-    invariants_dir = project_write_path(project, app_context_dir / "invariants")
-    features_dir = project_write_path(project, app_context_dir / "features")
-    invariants_dir.mkdir(parents=True, exist_ok=True)
-    features_dir.mkdir(parents=True, exist_ok=True)
-
     profile_path = project_write_path(project, PROFILE_RELATIVE_PATH)
-    profile_created = False
-    if not profile_path.is_file():
+    profile_created = not profile_path.is_file()
+    new_files: dict[str, str] = {}
+    if profile_created:
         profile_content = {
             "schema_version": 1,
             "app_id": derived_app_id,
@@ -4488,70 +4604,84 @@ def bootstrap_project(
             "features": features,
         }
         validate_profile(profile_content)
-        _write_json_atomic(profile_path, profile_content)
-        profile_created = True
-
-        product_inv = project_write_path(project, invariants_dir / "product.md")
-        if not product_inv.is_file():
-            product_inv.write_text(
-                f"# {derived_display_name} Core Product Invariants\n\n"
-                "1. Maintain backwards-compatible data models and serialization.\n"
-                "2. Ensure all external API and state mutations are validated and error-handled.\n"
-                "3. Keep automated test suites passing before finishing tasks.\n",
-                encoding="utf-8",
-            )
-
+        new_files[PROFILE_RELATIVE_PATH.as_posix()] = (
+            json.dumps(profile_content, ensure_ascii=False, indent=2) + "\n"
+        )
+        new_files[".app-context/invariants/product.md"] = (
+            f"# {derived_display_name} Core Product Invariants\n\n"
+            + _rule_todo("A purchase is charged once, even when the payment screen is opened twice.")
+        )
         # Feature skeletons only accompany a profile created here. An existing
         # profile is curated; inventing docs for directories it does not list
         # would contradict it.
         for feat in features:
-            fdoc = project_write_path(project, features_dir / f"{feat['id']}.md")
-            if not fdoc.is_file():
-                fdoc.write_text(
-                    f"# Feature: {feat['id'].replace('-', ' ').title()}\n\n"
-                    f"Scope: `{', '.join(feat['triggers'])}`\n\n"
-                    "## Invariants\n"
-                    "- Keep feature contracts clean and modular.\n",
-                    encoding="utf-8",
-                )
+            new_files[f".app-context/features/{feat['id']}.md"] = (
+                f"# Feature: {feat['id'].replace('-', ' ').title()}\n\n"
+                f"Scope: `{', '.join(feat['triggers'])}`\n\n"
+                "## Invariants\n\n"
+                + _rule_todo("Signing out deletes the stored session.")
+            )
     else:
         notes.append("Existing profile kept unchanged; detected commands and features were not applied.")
 
+    created: list[dict[str, Any]] = []
+    for relative, text in new_files.items():
+        path = project_write_path(project, Path(relative))
+        if path.is_file():
+            continue
+        _write_text_if_changed(path, text, None, dry_run)
+        created.append({"target": relative, "change": "create"})
+
     coverage: dict[str, Any] | None = None
     try:
-        coverage = feature_coverage(all_files, load_profile(project))
+        profile = profile_content if profile_created else load_profile(project)
+        coverage = feature_coverage(all_files, profile)
         notes.extend(_coverage_notes(all_files, coverage))
+        unwritten = [] if dry_run else unwritten_rule_files(project, profile)
+        if unwritten:
+            notes.append(
+                f"{len(unwritten)} rule file(s) hold no rule yet: {', '.join(unwritten[:ISSUE_LIST_LIMIT])}"
+                f"{_more(len(unwritten))}. Until you write one or two rules in each, agents are only told which "
+                f"files belong together. `{CLI_COMMAND} doctor` lists the ones still empty."
+            )
     except ProfileError as exc:
         notes.append(f"The existing profile is not valid: {exc}")
 
-    actions: list[dict[str, Any]] = [merge_gitignore(project)]
+    if not dry_run:
+        actions = integrate(False)
     installed_hooks: list[str] = []
-    if setup_hooks:
-        actions.extend(install_runtime_hooks(project))
-        installed_hooks.extend(["claude-code", "gemini-cli"])
-        actions.append(merge_codex_instructions(project))
-        installed_hooks.append("codex-instructions")
+    if setup_hooks and not dry_run:
+        installed_hooks = [*runtimes, *(["codex-instructions"] if instructions else [])]
 
     # The map is built last so the files written above do not make it stale on
     # the very first task.
-    map_data = build_application_map(project)
-    map_dest = write_application_map(project, map_data)
+    map_dest = project_write_path(project, MAP_RELATIVE_PATH)
+    map_change = "update" if map_dest.is_file() else "create"
+    if not dry_run:
+        write_application_map(project, build_application_map(project))
 
     return {
         "status": "ok",
         "project": str(project),
+        "dry_run": dry_run,
         "app_id": derived_app_id,
         "display_name": derived_display_name,
         "profile": str(profile_path),
-        "profile_created": profile_created,
+        "profile_created": profile_created and not dry_run,
         "map": str(map_dest),
         "detected_stacks": detected_stacks,
         "features_count": len(features),
         "coverage": coverage,
         "hooks_installed": installed_hooks,
-        "actions": actions,
+        "actions": [*created, *actions, {"target": str(MAP_RELATIVE_PATH), "change": map_change}],
         "notes": notes,
     }
+
+
+def broken_skill_links(project: Path) -> list[Path]:
+    """Links to this skill inside a project (`.claude/skills/context-guardian`) that lead nowhere."""
+    links = (folder / CLI_COMMAND for folder in sorted(project.glob(".*/skills")))
+    return [link for link in links if link.is_symlink() and not link.exists()]
 
 
 def upgrade_project(
@@ -4571,7 +4701,12 @@ def upgrade_project(
     """
     project = project.expanduser().resolve()
     if not (project / PROFILE_RELATIVE_PATH).is_file():
-        return {"status": "not-onboarded", "project": str(project)}
+        return {
+            "status": "not-onboarded",
+            "project": str(project),
+            "error": f"{project} has no Context Guardian profile, so there is nothing to upgrade. "
+                     f"To set it up, run: {engine_command('bootstrap', project)}",
+        }
 
     findings: list[dict[str, Any]] = []
     profile: dict[str, Any] | None = None
@@ -4580,10 +4715,17 @@ def upgrade_project(
     except ProfileError as exc:
         findings.append({"code": "invalid-profile", "message": str(exc)})
 
-    actions: list[dict[str, Any]] = []
-    actions.extend(install_runtime_hooks(project, only_existing=True, dry_run=dry_run))
-    actions.append(merge_codex_instructions(project, only_existing=True, dry_run=dry_run))
-    actions.append(merge_gitignore(project, dry_run=dry_run))
+    def integrate(dry_run: bool) -> list[dict[str, Any]]:
+        return [
+            *install_runtime_hooks(project, only_existing=True, dry_run=dry_run),
+            merge_codex_instructions(project, only_existing=True, dry_run=dry_run),
+            merge_gitignore(project, dry_run=dry_run),
+        ]
+
+    # A file that cannot be merged stops here, before anything is written.
+    actions = integrate(True)
+    if not dry_run:
+        actions = integrate(False)
 
     map_file = project / MAP_RELATIVE_PATH
     if not refresh_map:
@@ -4638,6 +4780,12 @@ def upgrade_project(
                 "action": f"git rm -r --cached --ignore-unmatch {' '.join(local_state)}",
             }
         )
+
+    for link in broken_skill_links(project):
+        findings.append({
+            "code": "broken-skill-link", "path": link.relative_to(project).as_posix(),
+            "action": "Delete this link; its target no longer exists.",
+        })
 
     changes = [a for a in actions if a.get("change") not in ("unchanged", "not-installed", "skipped")]
     return {
@@ -5207,6 +5355,8 @@ def begin_run(
     project = project.expanduser().resolve()
     if not project.is_dir():
         raise LifecycleError(f"project directory not found: {project}")
+    # The baseline skips what it cannot read, so a bad value would only show at `finish`.
+    protected_name_parts()
     run_id = f"run-{os.urandom(8).hex()}"
     baseline = capture_baseline(project)
     now = datetime.now(timezone.utc).isoformat()
@@ -6175,14 +6325,47 @@ def watch_project(
     return {"status": "ok", "scans": scans, "new_findings": new_total}
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
-    subparsers = parser.add_subparsers(dest="command", required=True)
+PROJECT_HELP = "application folder (default: the one this folder belongs to)"
+# How `--help` lists the commands.
+COMMAND_GROUPS = (
+    ("Set up", ("bootstrap", "upgrade", "install", "uninstall", "doctor")),
+    ("Every task (hooks do this in Claude Code and Gemini CLI)", ("begin", "finish", "status", "abort")),
+    ("Ask", ("inspect", "preflight-intent", "query-map", "impact-map", "check-twins", "inspect-safety", "trust")),
+    ("Map and profile upkeep", ("validate-profile", "build-map", "refresh-map", "check-map")),
+    ("Background and hooks", ("watch", "watch-status", "scan", "findings", "hook")),
+)
 
-    inspect_parser = subparsers.add_parser("inspect", help="select context for current changes")
-    inspect_parser.add_argument("--project", required=True, type=Path)
+
+class _VersionAction(argparse.Action):
+    def __call__(self, parser: argparse.ArgumentParser, *_: Any) -> None:
+        print(f"{CLI_COMMAND} {_installer().package_version()}")
+        parser.exit()
+
+
+def _command_overview(texts: dict[str, str]) -> str:
+    lines: list[str] = []
+    for title, names in COMMAND_GROUPS:
+        lines += [f"{title}:", *(f"  {name:<18}{texts[name]}" for name in names), ""]
+    lines.append(f"Options of one command: {CLI_COMMAND} <command> --help")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=CLI_COMMAND, usage=f"{CLI_COMMAND} <command> [options]",
+        description="Keeps coding agents inside an application's mapped features, rules and checks.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", "-V", action=_VersionAction, nargs=0, help="show the installed version")
+    # Listed by `_command_overview` instead: argparse knows no groups of commands.
+    subparsers = parser.add_subparsers(
+        dest="command", required=True, prog=CLI_COMMAND, metavar="<command>", help=argparse.SUPPRESS
+    )
+
+    inspect_parser = subparsers.add_parser("inspect", help="features, notes and checks for the current changes")
+    inspect_parser.add_argument("--project", type=Path, help=PROJECT_HELP)
     inspect_parser.add_argument("--base", help="optional git base branch or revision")
-    inspect_parser.add_argument("--map", dest="map_path", type=Path, default=MAP_RELATIVE_PATH)
+    inspect_parser.add_argument("--map", dest="map_path", type=Path, default=MAP_RELATIVE_PATH, help="map file")
     inspect_parser.add_argument("--no-map", action="store_true", help="skip graph impact traversal")
     inspect_parser.add_argument("--depth", type=int, default=3, help="impact traversal depth")
     inspect_parser.add_argument(
@@ -6193,68 +6376,71 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     validate_parser = subparsers.add_parser(
-        "validate-profile", help="validate one application profile"
+        "validate-profile", help="check .app-context/profile.json"
     )
-    validate_parser.add_argument("--project", required=True, type=Path)
+    validate_parser.add_argument("--project", type=Path, help=PROJECT_HELP)
 
     build_map_parser = subparsers.add_parser(
-        "build-map", help="build a code-derived application map"
+        "build-map", help="build the map of the code from scratch"
     )
-    build_map_parser.add_argument("--project", required=True, type=Path)
-    build_map_parser.add_argument("--output", type=Path, default=MAP_RELATIVE_PATH)
+    build_map_parser.add_argument("--project", type=Path, help=PROJECT_HELP)
+    build_map_parser.add_argument("--output", type=Path, default=MAP_RELATIVE_PATH, help="where to write the map")
 
     check_map_parser = subparsers.add_parser(
-        "check-map", help="check application map freshness and health"
+        "check-map", help="is the map up to date and complete?"
     )
-    check_map_parser.add_argument("--project", required=True, type=Path)
-    check_map_parser.add_argument("--map", dest="map_path", type=Path, default=MAP_RELATIVE_PATH)
+    check_map_parser.add_argument("--project", type=Path, help=PROJECT_HELP)
+    check_map_parser.add_argument("--map", dest="map_path", type=Path, default=MAP_RELATIVE_PATH, help="map file")
 
     refresh_map_parser = subparsers.add_parser(
-        "refresh-map", help="incrementally refresh an application map"
+        "refresh-map", help="bring the map up to date (finish does this itself)"
     )
-    refresh_map_parser.add_argument("--project", required=True, type=Path)
-    refresh_map_parser.add_argument("--map", dest="map_path", type=Path, default=MAP_RELATIVE_PATH)
-    refresh_map_parser.add_argument("--output", type=Path, default=MAP_RELATIVE_PATH)
-    refresh_map_parser.add_argument("--path", action="append", default=None)
+    refresh_map_parser.add_argument("--project", type=Path, help=PROJECT_HELP)
+    refresh_map_parser.add_argument("--map", dest="map_path", type=Path, default=MAP_RELATIVE_PATH, help="map file")
+    refresh_map_parser.add_argument("--output", type=Path, default=MAP_RELATIVE_PATH, help="where to write the map")
+    refresh_map_parser.add_argument("--path", action="append", default=None, help="file, relative to the project (repeatable)")
 
     query_map_parser = subparsers.add_parser(
-        "query-map", help="query a bounded application-map neighborhood"
+        "query-map", help="what a file or symbol is linked to"
     )
-    query_map_parser.add_argument("--project", required=True, type=Path)
-    query_map_parser.add_argument("--map", dest="map_path", type=Path, default=MAP_RELATIVE_PATH)
-    query_map_parser.add_argument("--path", action="append", default=[])
-    query_map_parser.add_argument("--symbol", action="append", default=[])
+    query_map_parser.add_argument("--project", type=Path, help=PROJECT_HELP)
+    query_map_parser.add_argument("--map", dest="map_path", type=Path, default=MAP_RELATIVE_PATH, help="map file")
+    query_map_parser.add_argument("--path", action="append", default=[], help="file, relative to the project (repeatable)")
+    query_map_parser.add_argument("--symbol", action="append", default=[], help="function or class name (repeatable)")
 
     impact_map_parser = subparsers.add_parser(
-        "impact-map", help="traverse a bounded transitive application impact graph"
+        "impact-map", help="what a change to a file or symbol can reach"
     )
-    impact_map_parser.add_argument("--project", required=True, type=Path)
-    impact_map_parser.add_argument("--map", dest="map_path", type=Path, default=MAP_RELATIVE_PATH)
-    impact_map_parser.add_argument("--path", action="append", default=[])
-    impact_map_parser.add_argument("--symbol", action="append", default=[])
-    impact_map_parser.add_argument("--depth", type=int, default=3)
+    impact_map_parser.add_argument("--project", type=Path, help=PROJECT_HELP)
+    impact_map_parser.add_argument("--map", dest="map_path", type=Path, default=MAP_RELATIVE_PATH, help="map file")
+    impact_map_parser.add_argument("--path", action="append", default=[], help="file, relative to the project (repeatable)")
+    impact_map_parser.add_argument("--symbol", action="append", default=[], help="function or class name (repeatable)")
+    impact_map_parser.add_argument("--depth", type=int, default=3, help="how many links to follow (0 to 8)")
     impact_map_parser.add_argument(
         "--direction",
         choices=("dependents", "dependencies", "both"),
         default="dependents",
+        help="who uses it (default), what it uses, or both",
     )
-    impact_map_parser.add_argument("--edge-kind", action="append", default=None)
+    impact_map_parser.add_argument("--edge-kind", action="append", default=None,
+                                   help="follow only this kind of link (repeatable): calls, contains, feature-owns, imports")
 
-    begin_parser = subparsers.add_parser("begin", help="begin task lifecycle and record baseline")
-    begin_parser.add_argument("--project", required=True, type=Path)
+    begin_parser = subparsers.add_parser("begin", help="start a task: record the state of the working tree")
+    begin_parser.add_argument("--project", type=Path, help=PROJECT_HELP)
     begin_parser.add_argument("--runtime", help="agent runtime identifier")
     begin_parser.add_argument("--session", dest="session_id", help="runtime session ID")
     begin_parser.add_argument("--turn", dest="turn_id", help="runtime turn ID")
 
-    status_parser = subparsers.add_parser("status", help="check task lifecycle run status")
-    status_parser.add_argument("--project", required=True, type=Path)
-    status_parser.add_argument("--run", dest="run_id", required=True, help="run ID")
+    status_parser = subparsers.add_parser("status", help="what a started task has changed so far")
+    status_parser.add_argument("--project", type=Path, help=PROJECT_HELP)
+    status_parser.add_argument("--run", dest="run_id", help="the run_id that begin returned")
 
-    finish_parser = subparsers.add_parser("finish", help="finish task lifecycle and evaluate completion")
-    finish_parser.add_argument("--project", required=True, type=Path)
-    finish_parser.add_argument("--run", dest="run_id", required=True, help="run ID")
-    finish_parser.add_argument("--max-retries", type=int, default=DEFAULT_MAX_RETRIES)
-    finish_parser.add_argument("--map", dest="map_path", type=Path, default=MAP_RELATIVE_PATH)
+    finish_parser = subparsers.add_parser("finish", help="check what the task changed")
+    finish_parser.add_argument("--project", type=Path, help=PROJECT_HELP)
+    finish_parser.add_argument("--run", dest="run_id", help="the run_id that begin returned")
+    finish_parser.add_argument("--max-retries", type=int, default=DEFAULT_MAX_RETRIES,
+                               help="how often an error sends the agent back")
+    finish_parser.add_argument("--map", dest="map_path", type=Path, default=MAP_RELATIVE_PATH, help="map file")
     finish_parser.add_argument(
         "--validation-level",
         choices=("quick", "full", "all"),
@@ -6262,33 +6448,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="validation planning level",
     )
 
-    abort_parser = subparsers.add_parser("abort", help="abort task lifecycle run")
-    abort_parser.add_argument("--project", required=True, type=Path)
-    abort_parser.add_argument("--run", dest="run_id", required=True, help="run ID")
+    abort_parser = subparsers.add_parser("abort", help="close a task without checking it")
+    abort_parser.add_argument("--project", type=Path, help=PROJECT_HELP)
+    abort_parser.add_argument("--run", dest="run_id", help="the run_id that begin returned")
     abort_parser.add_argument("--reason", help="reason for aborting")
 
     inspect_safety_parser = subparsers.add_parser(
-        "inspect-safety", help="inspect validation command safety and risk classification"
+        "inspect-safety", help="is a command safe to run without asking?"
     )
     inspect_safety_parser.add_argument("--command", dest="target_command", help="single command string to inspect")
-    inspect_safety_parser.add_argument("--project", type=Path, help="optional project path to inspect profile commands")
+    inspect_safety_parser.add_argument("--project", type=Path,
+                                       help="project whose profile commands and package.json scripts are read")
 
     trust_parser = subparsers.add_parser(
         "trust",
-        help="approve a project command to run without asking, on this machine only (never stored in the repository)",
+        help="approve a command to run without asking, on this machine only",
     )
-    trust_parser.add_argument("--project", required=True, type=Path)
+    trust_parser.add_argument("--project", type=Path, help=PROJECT_HELP)
     trust_action = trust_parser.add_mutually_exclusive_group(required=True)
     trust_action.add_argument("--command", dest="trust_command", help="command to approve, exactly as the profile lists it")
     trust_action.add_argument("--remove", dest="untrust_command", help="withdraw an approval")
     trust_action.add_argument("--list", action="store_true", help="show approved and requested commands")
 
     preflight_intent_parser = subparsers.add_parser(
-        "preflight-intent", help="route natural language task intent to features before making edits"
+        "preflight-intent", help="features and notes a task description points to"
     )
-    preflight_intent_parser.add_argument("--project", required=True, type=Path)
+    preflight_intent_parser.add_argument("--project", type=Path, help=PROJECT_HELP)
     preflight_intent_parser.add_argument("--intent", required=True, help="natural language task intent or user prompt")
-    preflight_intent_parser.add_argument("--map", dest="map_path", type=Path, default=MAP_RELATIVE_PATH)
+    preflight_intent_parser.add_argument("--map", dest="map_path", type=Path, default=MAP_RELATIVE_PATH, help="map file")
     preflight_intent_parser.add_argument(
         "--validation-level",
         choices=("quick", "full", "all"),
@@ -6297,36 +6484,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     check_twins_parser = subparsers.add_parser(
-        "check-twins", help="check cross-platform twin synchronization"
+        "check-twins", help="iOS / Android counterparts changed together, or not"
     )
-    check_twins_parser.add_argument("--project", required=True, type=Path)
-    check_twins_parser.add_argument("--path", action="append", default=None)
+    check_twins_parser.add_argument("--project", type=Path, help=PROJECT_HELP)
+    check_twins_parser.add_argument("--path", action="append", default=None, help="file, relative to the project (repeatable)")
 
     watch_parser = subparsers.add_parser(
         "watch",
-        help="run the background watcher until interrupted (detection outside the agent)",
+        help="scan in the background until interrupted",
     )
-    watch_parser.add_argument("--project", required=True, type=Path)
-    watch_parser.add_argument("--interval", type=float, default=DEFAULT_WATCH_INTERVAL)
+    watch_parser.add_argument("--project", type=Path, help=PROJECT_HELP)
+    watch_parser.add_argument("--interval", type=float, default=DEFAULT_WATCH_INTERVAL, help="seconds between scans")
     watch_parser.add_argument(
         "--iterations", type=int, default=None, help="stop after N scans (testing)"
     )
-    watch_parser.add_argument("--map-path", type=Path, default=MAP_RELATIVE_PATH)
+    watch_parser.add_argument("--map-path", type=Path, default=MAP_RELATIVE_PATH, help="map file")
 
     scan_parser = subparsers.add_parser(
-        "scan", help="run one watcher pass now and queue new findings"
+        "scan", help="run one background scan now"
     )
-    scan_parser.add_argument("--project", required=True, type=Path)
+    scan_parser.add_argument("--project", type=Path, help=PROJECT_HELP)
 
     watch_status_parser = subparsers.add_parser(
-        "watch-status", help="report whether a watcher is running for this project"
+        "watch-status", help="is a background scan running for this project?"
     )
-    watch_status_parser.add_argument("--project", required=True, type=Path)
+    watch_status_parser.add_argument("--project", type=Path, help=PROJECT_HELP)
 
     findings_parser = subparsers.add_parser(
-        "findings", help="hand over queued findings; silent when there are none"
+        "findings", help="hand over what the background scan found"
     )
-    findings_parser.add_argument("--project", required=True, type=Path)
+    findings_parser.add_argument("--project", type=Path, help=PROJECT_HELP)
     findings_parser.add_argument(
         "--peek",
         action="store_true",
@@ -6334,41 +6521,54 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     bootstrap_parser = subparsers.add_parser(
-        "bootstrap", help="bootstrap application profile, map, and runtime hooks"
+        "bootstrap", help="set up an application: profile, map, hooks"
     )
-    bootstrap_target = bootstrap_parser.add_mutually_exclusive_group(required=True)
-    bootstrap_target.add_argument("--project", type=Path)
+    bootstrap_target = bootstrap_parser.add_mutually_exclusive_group()
+    bootstrap_target.add_argument("--project", type=Path, help="application to set up (default: the current folder)")
     bootstrap_target.add_argument(
         "--workspace", type=Path,
         help="folder above onboarded applications: hooks for agent sessions opened there",
     )
     bootstrap_parser.add_argument("--app-id", help="application ID")
     bootstrap_parser.add_argument("--display-name", help="display name")
-    bootstrap_parser.add_argument("--no-hooks", action="store_true", help="skip installing runtime hooks")
+    bootstrap_agents = bootstrap_parser.add_mutually_exclusive_group()
+    bootstrap_agents.add_argument(
+        "--agent", action="append", type=agent_id, choices=AGENT_IDS,
+        help="write the integration files of this agent only (repeatable); all but Claude Code and "
+             "Gemini CLI follow AGENTS.md; default: all",
+    )
+    bootstrap_agents.add_argument("--no-hooks", action="store_true", help="write no hooks and no AGENTS.md block")
+    bootstrap_parser.add_argument("--dry-run", action="store_true", help="show what would be written, write nothing")
 
     upgrade_parser = subparsers.add_parser(
         "upgrade",
-        help="update an onboarded project's managed Context Guardian files to this version",
+        help="bring an application set up earlier to this version",
     )
-    upgrade_parser.add_argument("--project", required=True, type=Path)
+    upgrade_parser.add_argument("--project", type=Path, help=PROJECT_HELP)
     upgrade_parser.add_argument("--dry-run", action="store_true", help="report planned changes without writing")
     upgrade_parser.add_argument("--no-map", action="store_true", help="leave the generated map to the next finish")
+
+    for command_parser in subparsers.choices.values():
+        output = command_parser.add_mutually_exclusive_group()
+        output.add_argument("--json", action="store_true", help="JSON output, the default unless this is a terminal")
+        output.add_argument("--text", action="store_true", help="readable output, the default in a terminal")
 
     # Parsed by their own modules; listed here so they appear in --help.
     subparsers.add_parser(
         "hook",
-        help="runtime hook entry point for Claude Code and Gemini CLI (reads the event from stdin)",
+        help="what Claude Code and Gemini CLI call (reads the event from stdin)",
         add_help=False,
     )
     for name, text in MACHINE_COMMANDS.items():
         subparsers.add_parser(name, help=text, add_help=False)
 
+    parser.epilog = _command_overview({item.dest: item.help for item in subparsers._choices_actions})
     return parser
 
 
 MACHINE_COMMANDS = {
     "install": "make the skill available to the agents on this machine (asks first)",
-    "uninstall": "remove what install created; --project also cleans an application",
+    "uninstall": "remove the skill from the agents, or the hooks from one application",
     "doctor": "check the installation and the current application",
 }
 
@@ -6381,24 +6581,79 @@ def _run_hook(argv: list[str]) -> int:
     return runtime_connector.main(argv)
 
 
-def _run_installer(argv: list[str]) -> int:
+def _installer() -> Any:
     try:
         from . import installer
     except ImportError:  # run as a script from a clone, not as the installed package
         import installer
-    return installer.main(argv)
+    return installer
+
+
+def _readable(command: str, result: dict[str, Any]) -> str:
+    try:
+        from . import terminal_text
+    except ImportError:  # run as a script from a clone, not as the installed package
+        import terminal_text
+    return terminal_text.render(command, result)
+
+
+def use_utf8_streams() -> None:
+    """Paths and notes can hold any letter; the system's own encoding may not.
+
+    `backslashreplace` keeps a file name that is not valid text from ending the
+    command, and inside JSON it is still a valid escape.
+    """
+    for stream, errors in ((sys.stdin, "replace"), (sys.stdout, "backslashreplace"), (sys.stderr, "backslashreplace")):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors=errors)
+
+
+def _project_here(command: str) -> Path:
+    """The application a command without `--project` is about."""
+    here = Path.cwd().resolve()
+    if command == "bootstrap":
+        if _is_home_or_above(here):
+            raise ProfileError(f"{here} is your home folder or contains it; go to the application's folder first")
+        return here
+    return next((folder for folder in (here, *here.parents) if (folder / PROFILE_RELATIVE_PATH).is_file()), here)
+
+
+def _missing_run_error(command: str, project: Path) -> LifecycleError:
+    open_runs = []
+    for path in (project / RUNS_RELATIVE_PATH).glob("run-*.json"):
+        try:
+            record = load_run(project, path.stem)
+        except LifecycleError:
+            continue
+        if isinstance(record, dict) and record.get("status") == "ACTIVE":
+            open_runs.append((str(record.get("created_at")), path.stem))
+    listed = ", ".join(f"{run_id} (started {started[:16]})" for started, run_id in sorted(open_runs, reverse=True)[:5])
+    return LifecycleError(
+        f"which task? Run: {CLI_COMMAND} {command} --run <run_id>. "
+        + (f"Open tasks: {listed}" if listed else f"No task is open; {CLI_COMMAND} begin starts one.")
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
+    use_utf8_streams()
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["hook"]:
         return _run_hook(argv[1:])
     if argv[:1] and argv[0] in MACHINE_COMMANDS:
-        return _run_installer(argv)
+        return _installer().main(argv)
     args = build_parser().parse_args(argv)
-    # `inspect-safety --command` takes no project; every other command requires one.
-    project = args.project.expanduser().resolve() if getattr(args, "project", None) else None
+    as_text = args.text or (not args.json and sys.stdout.isatty())
+    project = args.project.expanduser().resolve() if args.project else None
     try:
+        # These two can do without a project.
+        if project is None and not getattr(args, "workspace", None) and not getattr(args, "target_command", None):
+            project = _project_here(args.command)
+        if project is not None and not project.is_dir():
+            raise MapError(f"there is no folder {project}; check the path given with --project")
+        if args.command in ("status", "finish", "abort") and not args.run_id:
+            raise _missing_run_error(args.command, onboarded_folder(project))
+        if args.command in ("query-map", "impact-map") and not (args.path or args.symbol):
+            raise MapError(f"name what to look up: {CLI_COMMAND} {args.command} --path <file> or --symbol <name>")
         if args.command == "build-map":
             map_data = build_application_map(project)
             destination = write_application_map(project, map_data, args.output)
@@ -6533,8 +6788,8 @@ def main(argv: list[str] | None = None) -> int:
                     except ProfileError:
                         profile = None
                 result = command_safety(args.target_command, profile, project)
-            elif getattr(args, "project", None):
-                profile = load_profile(args.project.expanduser().resolve())
+            else:
+                profile = load_profile(project)
                 commands_to_check: list[dict[str, Any]] = []
                 cmds = profile.get("commands", {}) if isinstance(profile.get("commands"), dict) else {}
                 for q in cmds.get("quick", []):
@@ -6553,8 +6808,6 @@ def main(argv: list[str] | None = None) -> int:
                     "safe_count": len([c for c in commands_to_check if c["tier"] == "safe"]),
                     "commands": commands_to_check,
                 }
-            else:
-                raise ProfileError("either --command or --project must be specified")
         elif args.command == "preflight-intent":
             profile = load_profile(project)
             map_data = None
@@ -6591,13 +6844,15 @@ def main(argv: list[str] | None = None) -> int:
                 refresh_map=not args.no_map,
             )
         elif args.command == "bootstrap" and args.workspace:
-            result = bootstrap_workspace(args.workspace)
+            result = bootstrap_workspace(args.workspace, agents=args.agent, dry_run=args.dry_run)
         elif args.command == "bootstrap":
             result = bootstrap_project(
                 project,
                 app_id=getattr(args, "app_id", None),
                 display_name=getattr(args, "display_name", None),
                 setup_hooks=not getattr(args, "no_hooks", False),
+                agents=args.agent,
+                dry_run=args.dry_run,
             )
         else:
             profile = load_profile(project)
@@ -6630,18 +6885,19 @@ def main(argv: list[str] | None = None) -> int:
             context_changes = uncommitted_context_files(project, args.base)
             if context_changes:
                 result["context_files"] = context_changes
-    except (ProfileError, MapError, LifecycleError) as exc:
-        print(
-            json.dumps(
-                {"status": "error", "error": str(exc)},
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-        )
+    except (ProfileError, MapError, LifecycleError, OSError) as exc:
+        message = str(exc)
+        if as_text:
+            print(f"Error: {message}", file=sys.stderr)
+        else:
+            print(json.dumps({"status": "error", "error": message}, ensure_ascii=False, separators=(",", ":")))
         return 2
 
-    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
-    return 0
+    if as_text:
+        print(_readable(args.command, result))
+    else:
+        print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+    return 2 if result.get("status") == "not-onboarded" else 0
 
 
 if __name__ == "__main__":

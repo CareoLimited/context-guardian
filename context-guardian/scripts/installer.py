@@ -5,8 +5,9 @@ linking (or, where links are not allowed, copying) this package's skill
 directory into each agent's user-level skills folder. It never edits an agent's
 own settings files; per-project hooks stay with `bootstrap`.
 
-`uninstall` removes only what `install` created, and with `--project` the
-Context Guardian hooks and managed blocks of one application.
+`uninstall` removes only what `install` created. With `--project` it removes the
+hooks, managed blocks and per-turn records of one application instead, and with
+`--project ... --all` both.
 
 `doctor` reports what works and what to run to fix the rest. It also covers
 manual use without any agent.
@@ -88,6 +89,11 @@ def _is_installed_package_dir(path: Path) -> bool:
     )
 
 
+def _is_skill_source(path: Path) -> bool:
+    """This skill in another clone of the repository."""
+    return (path / "SKILL.md").is_file() and (path / "scripts" / "context_guard.py").is_file()
+
+
 def _same_directory(a: Path, b: Path) -> bool:
     try:
         return a == b.resolve() or os.path.samefile(a, b)
@@ -98,9 +104,10 @@ def _same_directory(a: Path, b: Path) -> bool:
 def inspect_entry(entry: Path, package_root: Path) -> dict[str, Any]:
     """Classify `<agent skills>/context-guardian`.
 
-    states: missing, current (points at this package), stale (an older
-    Context Guardian install that can be replaced safely), conflict (something
-    this tool did not create; never touched).
+    states: missing, current (points at this package), stale (a link to another
+    or older copy of Context Guardian, or to a folder that no longer exists; it
+    can be replaced safely), conflict (something this tool did not create; never
+    touched).
     """
     if entry.is_symlink():
         # Resolve the entry itself: on Windows os.readlink returns a `\\?\`
@@ -112,7 +119,7 @@ def inspect_entry(entry: Path, package_root: Path) -> dict[str, Any]:
             resolved = raw if raw.is_absolute() else (entry.parent / raw)
         if _same_directory(resolved, package_root):
             return {"state": "current", "kind": "link", "target": str(resolved)}
-        if _is_installed_package_dir(resolved):
+        if _is_installed_package_dir(resolved) or _is_skill_source(resolved) or not entry.exists():
             return {"state": "stale", "kind": "link", "target": str(resolved)}
         return {"state": "conflict", "kind": "link", "target": str(resolved)}
     if entry.is_dir():
@@ -228,11 +235,11 @@ def apply_uninstall(plan: list[dict[str, Any]]) -> None:
 # Project integration removal
 
 
-def _strip_block(text: str, start: str, end: str) -> str | None:
-    if start not in text or end not in text:
+def _strip_block(text: str, start: str, end: str, path: Path) -> str | None:
+    around = context_guard.split_managed_block(text, start, end, path)
+    if around is None:
         return None
-    prefix, remainder = text.split(start, 1)
-    _, suffix = remainder.split(end, 1)
+    prefix, suffix = around
     joined = prefix.rstrip("\n")
     rest = suffix.lstrip("\n")
     if joined and rest:
@@ -240,8 +247,21 @@ def _strip_block(text: str, start: str, end: str) -> str | None:
     return (joined + "\n" if joined else "") + rest
 
 
+RECORD_FILES = ("run-*.json", "session_*.json", "notes_session_*.json", ".*.tmp")
+
+
+def _record_files(project: Path) -> list[Path]:
+    """The generated map and the per-turn records: local, and nothing a person wrote."""
+    runs = context_guard.project_write_path(project, context_guard.RUNS_RELATIVE_PATH)
+    found = {path for pattern in RECORD_FILES for path in runs.glob(pattern)}
+    # Findings were kept in the project up to 0.2.0; now see `findings_path`.
+    found.update(project / name for name in (
+        Path(".app-context/findings.json"), context_guard.WATCHER_RELATIVE_PATH, context_guard.MAP_RELATIVE_PATH))
+    return sorted(path for path in found if path.is_file() and not path.is_symlink())
+
+
 def plan_project_removal(project: Path) -> list[dict[str, Any]]:
-    """What `uninstall --project` would change. `.app-context/` itself is kept."""
+    """What `uninstall --project` would change. The profile and notes are kept."""
     plan = []
     for relative in (Path(".claude/settings.json"), Path(".gemini/settings.json")):
         path = project / relative
@@ -286,9 +306,7 @@ def plan_project_removal(project: Path) -> list[dict[str, Any]]:
         (Path(".gitignore"), context_guard.GITIGNORE_START, context_guard.GITIGNORE_END),
     ):
         path = project / relative
-        if not path.is_file():
-            continue
-        stripped = _strip_block(path.read_text(encoding="utf-8"), start, end)
+        stripped = _strip_block(context_guard.read_shared_text(path) or "", start, end, path)
         if stripped is None:
             continue
         plan.append({
@@ -296,11 +314,30 @@ def plan_project_removal(project: Path) -> list[dict[str, Any]]:
             "action": "delete-file" if not stripped.strip() else "update",
             "_content": stripped,
         })
+    # The .gitignore block goes away too, so what it kept out of git would be committed.
+    records = _record_files(project)
+    if records:
+        plan.append({
+            "target": ".app-context", "action": "delete-records", "count": len(records), "_files": records,
+        })
+    findings = context_guard.findings_path(project)
+    if findings.is_file():
+        plan.append({"target": str(findings), "action": "delete-findings"})
     return plan
 
 
 def apply_project_removal(project: Path, plan: list[dict[str, Any]]) -> None:
     for step in plan:
+        if step["action"] == "delete-records":
+            for record in step["_files"]:
+                context_guard.project_write_path(project, record).unlink(missing_ok=True)
+            for folder in (project / context_guard.RUNS_RELATIVE_PATH, (project / context_guard.MAP_RELATIVE_PATH).parent):
+                if folder.is_dir() and not folder.is_symlink() and not any(folder.iterdir()):
+                    folder.rmdir()
+            continue
+        if step["action"] == "delete-findings":  # this project's list, in the user's configuration
+            Path(step["target"]).unlink(missing_ok=True)
+            continue
         path = context_guard.project_write_path(project, Path(step["target"]))
         if step["action"] == "delete-file":
             path.unlink()
@@ -385,9 +422,21 @@ def _workspace_checks(workspace: Path) -> list[dict[str, str]]:
 
 def _project_checks(project: Path) -> list[dict[str, str]]:
     checks = []
+    if not (project / context_guard.PROFILE_RELATIVE_PATH).is_file():
+        return [_check("fail", "Profile", f"{project} is not set up for Context Guardian",
+                       context_guard.engine_command("bootstrap", project))]
     try:
-        context_guard.load_profile(project)
+        profile = context_guard.load_profile(project)
         checks.append(_check("ok", "Profile", str(project / context_guard.PROFILE_RELATIVE_PATH)))
+        unwritten = context_guard.unwritten_rule_files(project, profile)
+        if unwritten:
+            checks.append(_check(
+                "warn", "Rules", f"{len(unwritten)} file(s) hold no rule yet: {', '.join(unwritten[:5])}"
+                + (f" and {len(unwritten) - 5} more" if len(unwritten) > 5 else ""),
+                "Write one or two rules in each that no change may break; the README shows an example",
+            ))
+        else:
+            checks.append(_check("ok", "Rules", "every rule file and feature note has content"))
     except context_guard.ProfileError as exc:
         checks.append(_check("fail", "Profile", str(exc), "Fix .app-context/profile.json"))
 
@@ -398,9 +447,10 @@ def _project_checks(project: Path) -> list[dict[str, str]]:
         except context_guard.MapError as exc:
             checks.append(_check("fail", label, str(exc)))
             continue
+        hooks = settings.get("hooks")
         commands = [
             h.get("command", "")
-            for groups in (settings.get("hooks") or {}).values() if isinstance(groups, list)
+            for groups in (hooks.values() if isinstance(hooks, dict) else ()) if isinstance(groups, list)
             for g in groups if isinstance(g, dict) and isinstance(g.get("hooks"), list)
             for h in g["hooks"] if context_guard._is_managed_handler(h)
         ]
@@ -414,14 +464,25 @@ def _project_checks(project: Path) -> list[dict[str, str]]:
             checks.append(_installed_check(label, runtime, [project]))
 
     agents_md = project / "AGENTS.md"
-    text = agents_md.read_text(encoding="utf-8") if agents_md.is_file() else ""
-    if context_guard.AGENTS_START not in text:
-        checks.append(_check("info", "AGENTS.md instructions", "not installed in this project"))
-    elif "python3 " in text.split(context_guard.AGENTS_START, 1)[1].split(context_guard.AGENTS_END, 1)[0]:
-        checks.append(_check("warn", "AGENTS.md instructions", "older format with an absolute path",
-                             f"{context_guard.CLI_COMMAND} upgrade --project ."))
+    try:
+        text = context_guard.read_shared_text(agents_md) or ""
+        around = context_guard.split_managed_block(
+            text, context_guard.AGENTS_START, context_guard.AGENTS_END, agents_md)
+    except context_guard.MapError as exc:
+        checks.append(_check("fail", "AGENTS.md instructions", str(exc)))
     else:
-        checks.append(_check("ok", "AGENTS.md instructions", "installed"))
+        if around is None:
+            checks.append(_check("info", "AGENTS.md instructions", "not installed in this project"))
+        elif context_guard.codex_instruction_block() not in text:
+            checks.append(_check("warn", "AGENTS.md instructions", "written by another version",
+                                 f"{context_guard.CLI_COMMAND} upgrade --project ."))
+        else:
+            checks.append(_check("ok", "AGENTS.md instructions", "installed"))
+
+    for link in context_guard.broken_skill_links(project):
+        checks.append(_check("warn", "Skill link in this project",
+                             f"{link.relative_to(project).as_posix()} leads to a folder that no longer exists",
+                             "Delete this link"))
 
     map_file = project / context_guard.MAP_RELATIVE_PATH
     if not map_file.is_file():
@@ -503,12 +564,20 @@ def run_doctor(home: Path, package_root: Path, project: Path | None) -> dict[str
             checks.append(_check("warn", label, "not installed",
                                  f"{context_guard.CLI_COMMAND} install --agent {row['agent']}"))
         elif state == "stale":
-            checks.append(_check("warn", label, "points at an older installation",
+            target = row.get("target", row["entry"])
+            checks.append(_check("warn", label, f"points at another copy of Context Guardian ({target})",
                                  f"{context_guard.CLI_COMMAND} install --agent {row['agent']}"))
         else:
             target = row.get("target", row["entry"])
             checks.append(_check("warn", label, f"{row['entry']} exists but was not created by this tool ({target})",
                                  "Remove it yourself, or for a link run install with --force"))
+    try:
+        hidden = context_guard.protected_name_parts()
+        if hidden:
+            checks.append(_check("info", "Hidden files", "files and folders whose name contains "
+                                 f"{', '.join(hidden)} are never scanned ({context_guard.PROTECTED_PARTS_VARIABLE})"))
+    except context_guard.MapError as exc:
+        checks.append(_check("fail", "Hidden files", str(exc)))
     if not detected_any:
         checks.append(_check("info", "Agents", "none detected; manual use needs only the command"))
 
@@ -585,20 +654,28 @@ def _cmd_install(args: argparse.Namespace, home: Path, package_root: Path) -> tu
 
 def _cmd_uninstall(args: argparse.Namespace, home: Path, package_root: Path) -> tuple[int, dict[str, Any], list[str]]:
     out = ["Context Guardian uninstall", ""]
-    agent_plan = [] if args.project_only else plan_uninstall(home, package_root, args.agent)
+    # One application is not a reason to take the skill away from all the others.
+    with_agents = args.project is None or args.all or (bool(args.agent) and not args.project_only)
+    agent_plan = plan_uninstall(home, package_root, args.agent) if with_agents else []
     project_plan: list[dict[str, Any]] = []
     project = args.project.expanduser().resolve() if args.project else None
     if project is not None:
+        if not project.is_dir():
+            raise InstallError(f"there is no folder {project}; check the path given with --project")
         project_plan = plan_project_removal(project)
     for step in agent_plan:
         word = "remove" if step["action"] == "remove" else "skip: not created by this tool"
         out.append(f"  {step['name']}: {word}")
         out.append(f"      {step['entry']}")
     for step in project_plan:
-        word = "delete (only Context Guardian content)" if step["action"] == "delete-file" else "remove Context Guardian entries"
+        word = {
+            "delete-file": "delete (only Context Guardian content)",
+            "delete-records": f"delete the generated map and per-turn records ({step.get('count')} file(s))",
+            "delete-findings": "delete (what the background scan found in this application)",
+        }.get(step["action"], "remove Context Guardian entries")
         out.append(f"  {project / step['target']}: {word}")
     if project is not None and (project / ".app-context").is_dir():
-        out.append(f"  {project / '.app-context'}: kept (your profile, map and notes; delete it yourself if unwanted)")
+        out.append(f"  {project / '.app-context'}: profile and notes are kept; delete the folder yourself if unwanted")
     changes = [s for s in agent_plan if s["action"] == "remove"] + project_plan
     payload = {"agents": agent_plan, "project": _public(project_plan)}
     if not changes:
@@ -612,7 +689,10 @@ def _cmd_uninstall(args: argparse.Namespace, home: Path, package_root: Path) -> 
     apply_uninstall(agent_plan)
     if project is not None:
         apply_project_removal(project, project_plan)
-    out.append("\nDone. The command itself stays installed: uv tool uninstall context-guardian-cli")
+    if not with_agents:
+        out.append("\nDone. The agents keep the skill for other applications; with --all it is removed too.")
+    else:
+        out.append("\nDone. The command itself stays installed: uv tool uninstall context-guardian-cli")
     return 0, {"status": "ok", **payload}, out
 
 
@@ -639,14 +719,20 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     install = sub.add_parser("install", help="make the skill available to the agents on this machine")
-    install.add_argument("--agent", action="append", choices=AGENT_IDS,
-                         help="install for this agent only (repeatable); default: every detected agent")
+    install.add_argument("--agent", action="append", type=context_guard.agent_id, choices=AGENT_IDS,
+                         help="install for this agent only (repeatable); default: every detected agent; "
+                              "codex, cline, opencode, zed, warp and amp mean agents")
     install.add_argument("--force", action="store_true", help="replace an unrelated link (never a real directory)")
 
-    uninstall = sub.add_parser("uninstall", help="remove what install created; --project also cleans an application")
-    uninstall.add_argument("--agent", action="append", choices=AGENT_IDS, help="only this agent (repeatable)")
-    uninstall.add_argument("--project", type=Path, help="also remove hooks and managed blocks from this application")
-    uninstall.add_argument("--project-only", action="store_true", help="with --project: leave agent skills alone")
+    uninstall = sub.add_parser("uninstall", help="remove the skill from the agents, or the hooks from one application")
+    uninstall.add_argument("--agent", action="append", type=context_guard.agent_id, choices=AGENT_IDS,
+                           help="only this agent (repeatable)")
+    uninstall.add_argument("--project", type=Path,
+                           help="clean this application (or workspace folder) and leave the agents' skill alone")
+    extent = uninstall.add_mutually_exclusive_group()
+    extent.add_argument("--all", action="store_true", help="with --project: remove the agents' skill as well")
+    # What --project alone does now; still accepted because scripts may use it.
+    extent.add_argument("--project-only", action="store_true", help=argparse.SUPPRESS)
 
     doctor = sub.add_parser("doctor", help="check the installation and the current application")
     doctor.add_argument("--project", type=Path, help="application to check (default: the one containing this directory)")
@@ -664,8 +750,8 @@ def main(argv: list[str]) -> int:
     home = Path.home()
     package_root = context_guard.PACKAGE_ROOT
     handlers = {"install": _cmd_install, "uninstall": _cmd_uninstall, "doctor": _cmd_doctor}
-    if args.command == "uninstall" and args.project_only and not args.project:
-        print("--project-only needs --project", file=sys.stderr)
+    if args.command == "uninstall" and (args.project_only or args.all) and not args.project:
+        print(f"--{'all' if args.all else 'project-only'} needs --project", file=sys.stderr)
         return 2
     try:
         code, payload, out = handlers[args.command](args, home, package_root)

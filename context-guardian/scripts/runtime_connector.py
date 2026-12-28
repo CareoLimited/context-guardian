@@ -608,6 +608,7 @@ def _run_event(project: Path, runtime_name: str, event: str, payload: dict[str, 
 
 def main(argv: list[str] | None = None) -> int:
     """Entry point for `context-guardian hook ...` (argv given) or this script."""
+    context_guard.use_utf8_streams()
     parser = build_parser(prog=f"{context_guard.CLI_COMMAND} hook" if argv is not None else None)
     args, unknown = parser.parse_known_args(argv)
 

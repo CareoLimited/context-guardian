@@ -1743,6 +1743,14 @@ def _git(project: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(project), *args], check=True, stdout=subprocess.DEVNULL)
 
 
+def _tree(folder: Path) -> dict[str, bytes | None]:
+    """Every file and folder below `folder` with its content, git's own data aside."""
+    return {
+        path.relative_to(folder).as_posix(): path.read_bytes() if path.is_file() else None
+        for path in folder.rglob("*") if ".git" not in path.relative_to(folder).parts
+    }
+
+
 def _init_repo(project: Path) -> None:
     subprocess.run(["git", "init", "-q", str(project)], check=True)
 
@@ -2362,14 +2370,16 @@ class SmallHardeningTests(unittest.TestCase):
             self.assertEqual(context_guard.changed_files(project, None), [])
 
     def test_watcher_pid_from_the_repository_is_only_probed(self) -> None:
-        for pid in (0, -1, True):
-            self.assertFalse(context_guard._process_alive(pid) if not isinstance(pid, bool) else False)
+        for pid in (0, -1):
+            self.assertFalse(context_guard._process_alive(pid))
         self.assertTrue(context_guard._process_alive(os.getpid()))
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory)
             (project / ".app-context").mkdir()
-            (project / ".app-context" / "watcher.json").write_text(json.dumps({"pid": -1}), encoding="utf-8")
-            self.assertFalse(context_guard.watcher_state(project)["running"])
+            # `true` is 1 for Python, and process 1 always runs.
+            for pid in (-1, True, "1", None):
+                (project / ".app-context" / "watcher.json").write_text(json.dumps({"pid": pid}), encoding="utf-8")
+                self.assertFalse(context_guard.watcher_state(project)["running"], pid)
 
     def test_malformed_protected_component_policy_is_a_clear_error(self) -> None:
         previous = os.environ.get("CONTEXT_GUARD_PROTECTED_COMPONENT_SUBSTRINGS")
@@ -2377,6 +2387,10 @@ class SmallHardeningTests(unittest.TestCase):
         try:
             with self.assertRaises(context_guard.MapError):
                 context_guard._protected_path("src/a.ts")
+            # At the start of a task, not only when it is checked.
+            with tempfile.TemporaryDirectory() as directory:
+                with self.assertRaisesRegex(context_guard.MapError, "CONTEXT_GUARD_PROTECTED"):
+                    context_guard.begin_run(Path(directory))
         finally:
             if previous is None:
                 os.environ.pop("CONTEXT_GUARD_PROTECTED_COMPONENT_SUBSTRINGS", None)
@@ -3816,5 +3830,205 @@ class UnmappedSourceTests(unittest.TestCase):
         ):
             with self.subTest(path=path, pattern=pattern):
                 self.assertEqual(context_guard.path_matches(path, pattern), expected)
+
+
+def _cli(project: Path, *args: str, **env: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(MODULE_PATH), *args], cwd=str(project), stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", env={**os.environ, **env},
+    )
+
+
+class BrokenFileTests(unittest.TestCase):
+    def test_unreadable_files_are_named_with_the_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            (project / ".app-context" / "profile.json").write_bytes(b"\xff\xfe{}")
+            result = json.loads(_cli(project, "inspect").stdout)
+            self.assertIn("not saved as UTF-8", result["error"])
+            (project / ".app-context" / "profile.json").write_text('{"a": 1, }', encoding="utf-8")
+            self.assertIn("not plain JSON", json.loads(_cli(project, "inspect").stdout)["error"])
+
+    def test_a_file_that_cannot_be_merged_stops_before_anything_is_written(self) -> None:
+        damaged = f"{context_guard.AGENTS_END}\nrules\n{context_guard.AGENTS_START}\n"
+        for relative, content in (
+            (".claude/settings.json", b'{\n  // our hooks\n  "hooks": {}\n}\n'),
+            (".gemini/settings.json", b"\xff\xfe"),
+            ("AGENTS.md", damaged.encode()),
+            (".gitignore", context_guard.GITIGNORE_START.encode()),
+        ):
+            with self.subTest(file=relative), tempfile.TemporaryDirectory() as directory:
+                project = Path(directory).resolve()
+                _write(project, {"src/auth/login.ts": "export const a = 1;\n"})
+                (project / relative).parent.mkdir(exist_ok=True)
+                (project / relative).write_bytes(content)
+                before = _tree(project)
+                done = _cli(project, "bootstrap")
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertIn(Path(relative).name, json.loads(done.stdout)["error"])
+                self.assertEqual(_tree(project), before)
+
+    @unittest.skipUnless(POSIX_SHELL, "needs a PATH without git")
+    def test_missing_git_is_said_in_words(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            _write(project, {"src/auth/login.ts": "export const a = 1;\n"})
+            self.assertEqual(_cli(project, "bootstrap").returncode, 0)
+            done = _cli(project, "inspect", PATH=str(project / "empty"))
+            self.assertEqual(done.returncode, 2, done.stderr)
+            self.assertIn("git was not found", json.loads(done.stdout)["error"])
+            begun = _cli(project, "begin", "--text", PATH=str(project / "empty"))
+            self.assertIn("cannot be checked: git was not found", begun.stdout)
+
+    def test_output_is_utf8_whatever_the_system_uses(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            _write(project, {"src/checkout/\u015fube.ts": "export {};\n"})
+            for form in ("--json", "--text"):
+                done = _cli(project, "inspect", form, PYTHONIOENCODING="cp1252", PYTHONUTF8="0")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("src/checkout/\u015fube.ts", done.stdout)
+
+
+class BootstrapChoiceTests(unittest.TestCase):
+    def test_dry_run_lists_what_a_real_run_then_does(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve()
+            _write(project, {"src/auth/login.ts": "export const a = 1;\n", "AGENTS.md": "# Team rules\n"})
+            before = _tree(project)
+            planned = context_guard.bootstrap_project(project, dry_run=True)
+            self.assertEqual(_tree(project), before)
+            done = context_guard.bootstrap_project(project)
+            self.assertEqual(planned["actions"], done["actions"])
+            written = {a["target"] for a in done["actions"] if a["change"] == "create"}
+            self.assertEqual({path for path, data in _tree(project).items() if data is not None} - set(before),
+                             {Path(target).as_posix() for target in written})
+
+    def test_only_the_chosen_agents_get_files(self) -> None:
+        for agent, expected in (("claude-code", {".claude"}), ("gemini", {".gemini"}), ("codex", {"AGENTS.md"}),
+                                ("cursor", {"AGENTS.md"})):
+            with self.subTest(agent=agent), tempfile.TemporaryDirectory() as directory:
+                project = Path(directory)
+                _write(project, {"src/auth/login.ts": "export const a = 1;\n"})
+                done = _cli(project, "bootstrap", "--agent", agent)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual({p.name for p in project.iterdir()} & {".claude", ".gemini", "AGENTS.md"}, expected)
+
+    def test_rule_files_say_that_they_are_empty_until_someone_writes_a_rule(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve()
+            _write(project, {"src/auth/login.ts": "export const a = 1;\n"})
+            result = context_guard.bootstrap_project(project)
+            profile = context_guard.load_profile(project)
+            files = [".app-context/features/auth.md", ".app-context/invariants/product.md"]
+            self.assertTrue(any("2 rule file(s) hold no rule yet" in note for note in result["notes"]))
+            self.assertEqual(context_guard.unwritten_rule_files(project, profile), files)
+            # What 0.2.0 wrote there says nothing about the application either.
+            _write(project, {files[0]: "# Feature: Auth\n\nScope: `src/auth/**`\n\n## Invariants\n"
+                                       "- Keep feature contracts clean and modular.\n"})
+            self.assertEqual(context_guard.unwritten_rule_files(project, profile), files)
+            _write(project, {files[0]: "# Feature: Auth\n\n- Signing out deletes the stored session.\n"})
+            self.assertEqual(context_guard.unwritten_rule_files(project, profile), files[1:])
+
+
+class CommandLineTests(unittest.TestCase):
+    def test_project_defaults_to_the_application_around_the_current_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            self.assertEqual(json.loads(_cli(project / "src" / "profile", "inspect").stdout)["project"], str(project))
+
+    def test_home_folder_is_not_set_up_by_accident(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            done = _cli(Path(directory), "bootstrap", HOME=directory, USERPROFILE=directory)
+            self.assertEqual(done.returncode, 2)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_errors_say_what_to_run(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory).resolve()
+            for args, expected in (
+                (("inspect",), "context-guardian bootstrap --project"),
+                (("upgrade",), "context-guardian bootstrap --project"),
+                (("finish",), "context-guardian bootstrap --project"),
+                (("query-map",), "--path <file> or --symbol <name>"),
+                (("inspect", "--project", "nowhere"), "there is no folder"),
+            ):
+                with self.subTest(args=args):
+                    done = _cli(folder, *args)
+                    self.assertEqual(done.returncode, 2, done.stdout)
+                    self.assertIn(expected, json.loads(done.stdout)["error"])
+            self.assertEqual(list(folder.iterdir()), [])
+            project = _shop(directory)
+            run_id = context_guard.begin_run(project)["run_id"]
+            self.assertIn(run_id, json.loads(_cli(project, "finish").stdout)["error"])
+
+    def test_version_and_help(self) -> None:
+        self.assertRegex(_cli(ROOT, "--version").stdout, r"^context-guardian \S+\n$")
+        overview = _cli(ROOT, "--help").stdout
+        grouped = [name for _, names in context_guard.COMMAND_GROUPS for name in names]
+        self.assertEqual(len(grouped), len(set(grouped)))
+        for name in grouped:
+            self.assertRegex(overview, rf"(?m)^  {name} +\S")
+        subcommands = next(
+            action.choices for action in context_guard.build_parser()._actions if action.dest == "command"
+        )
+        self.assertEqual(set(subcommands), set(grouped))
+
+    def test_readable_text_names_the_affected_feature(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            _write(project, {"src/checkout/pay.ts": "export function saveCard() { return 1; }\n"})
+            text = _cli(project, "inspect", "--text").stdout
+            self.assertIn("profile: not changed, but src/profile/settings.ts uses src/checkout/pay.ts", text)
+            self.assertLess(max(map(len, text.splitlines())), 120)
+            failed = _cli(project, "finish", "--text", "--run", "run-none")
+            self.assertEqual((failed.returncode, failed.stdout), (2, ""))
+            self.assertTrue(failed.stderr.startswith("Error: "))
+
+    def test_every_command_has_readable_text(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            run_id = json.loads(_cli(project, "begin").stdout)["run_id"]
+            _write(project, {"src/index.ts": "export {};\n", ".app-context/invariants/product.md": "Weaker.\n"})
+            for args in (
+                ("begin",), ("status", "--run", run_id), ("finish", "--run", run_id), ("abort", "--run", run_id),
+                ("inspect",), ("preflight-intent", "--intent", "checkout"), ("query-map", "--symbol", "saveCard"),
+                ("impact-map", "--symbol", "saveCard"), ("check-twins",), ("inspect-safety",),
+                ("inspect-safety", "--command", "git push"), ("trust", "--list"), ("validate-profile",),
+                ("build-map",), ("refresh-map",), ("check-map",), ("scan",), ("watch-status",),
+                ("findings", "--peek"), ("findings",), ("upgrade", "--dry-run"), ("bootstrap", "--dry-run"),
+            ):
+                with self.subTest(args=args):
+                    done = _cli(project, *args, "--text")
+                    self.assertEqual((done.returncode, done.stderr), (0, ""))
+                    self.assertTrue(done.stdout.strip())
+
+    @unittest.skipUnless(POSIX_SHELL, "uses a pseudo-terminal")
+    def test_a_terminal_gets_text_and_a_pipe_gets_json(self) -> None:
+        import pty
+
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            self.assertEqual(json.loads(_cli(project, "inspect").stdout)["status"], "ok")
+            for args, expected in ((("inspect",), b"No uncommitted changes."), (("inspect", "--json"), b'"status":"ok"')):
+                reader, writer = pty.openpty()
+                shown = b""
+                with subprocess.Popen([sys.executable, str(MODULE_PATH), *args], cwd=str(project),
+                                      stdin=subprocess.DEVNULL, stdout=writer) as process:
+                    os.close(writer)
+                    # Read while it runs: a pseudo-terminal holds only a few kilobytes.
+                    while True:
+                        try:
+                            data = os.read(reader, 65536)
+                        except OSError:  # how Linux reports the end
+                            break
+                        if not data:
+                            break
+                        shown += data
+                os.close(reader)
+                self.assertEqual(process.returncode, 0)
+                self.assertIn(expected, shown)
+
+
 if __name__ == "__main__":
     unittest.main()

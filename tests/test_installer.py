@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("GIT_AUTHOR_NAME", "Context Guardian Tests")
 os.environ.setdefault("GIT_AUTHOR_EMAIL", "tests@example.invalid")
@@ -140,7 +141,42 @@ class InstallTests(unittest.TestCase):
             self.assertFalse(entry.exists())
 
 
+    @unittest.skipUnless(SYMLINKS, "symlinks are not available to this user")
+    def test_link_to_a_moved_or_other_clone_is_ours(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = self._home(directory, ".claude", ".gemini")
+            clone = Path(directory) / "clone" / "context-guardian"
+            (clone / "scripts").mkdir(parents=True)
+            (clone / "SKILL.md").write_text("x", encoding="utf-8")
+            (clone / "scripts" / "context_guard.py").write_text("", encoding="utf-8")
+            for agent, target in ((".claude", clone), (".gemini", Path(directory) / "moved" / "context-guardian")):
+                (home / agent / "skills").mkdir()
+                os.symlink(target, home / agent / "skills" / "context-guardian")
+            self.assertEqual({s["action"] for s in installer.plan_install(home, PACKAGE_ROOT)}, {"replace"})
+            self.assertEqual([s["action"] for s in installer.plan_uninstall(home, PACKAGE_ROOT)], ["remove", "remove"])
+            installer.apply_install(installer.plan_install(home, PACKAGE_ROOT), PACKAGE_ROOT)
+            self.assertTrue((home / ".gemini/skills/context-guardian/SKILL.md").samefile(PACKAGE_ROOT / "SKILL.md"))
+            self.assertTrue((clone / "SKILL.md").is_file())
+
+    def test_agent_names_are_the_same_everywhere(self) -> None:
+        self.assertEqual(installer.AGENT_IDS, context_guard.AGENT_IDS)
+        self.assertLessEqual(set(context_guard.AGENT_ALIASES.values()), set(installer.AGENT_IDS))
+
+
 class CliTests(unittest.TestCase):
+    def test_codex_is_accepted_by_its_name(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            done = run_cli(home, "install", "--agent", "codex", "--yes")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertTrue((home / ".agents/skills/context-guardian/SKILL.md").is_file())
+
+    def test_uninstall_names_a_folder_that_does_not_exist(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            done = run_cli(Path(directory), "uninstall", "--project", "nowhere", "--yes")
+            self.assertEqual(done.returncode, 2)
+            self.assertIn("there is no folder", done.stderr)
+
     def test_install_asks_before_changing_anything(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
@@ -241,7 +277,107 @@ class CliTests(unittest.TestCase):
             self.assertEqual(checks["Twin project"]["status"], "warn")
 
 
+    def _bootstrapped(self, directory: str) -> Path:
+        project = Path(directory).resolve() / "app"
+        (project / "src" / "auth").mkdir(parents=True)
+        (project / "src" / "auth" / "login.ts").write_text("export const a = 1;\n", encoding="utf-8")
+        context_guard.bootstrap_project(project)
+        return project
+
+    def _check(self, directory: str, project: Path, name: str) -> dict:
+        return next(c for c in installer.run_doctor(Path(directory), PACKAGE_ROOT, project)["checks"] if c["check"] == name)
+
+    def test_doctor_counts_files_without_a_rule(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = self._bootstrapped(directory)
+            check = self._check(directory, project, "Rules")
+            self.assertEqual(check["status"], "warn")
+            self.assertIn("2 file(s) hold no rule yet", check["detail"])
+            for note in ("invariants/product.md", "features/auth.md"):
+                (project / ".app-context" / note).write_text("- Never store a password.\n", encoding="utf-8")
+            self.assertEqual(self._check(directory, project, "Rules")["status"], "ok")
+
+    def test_doctor_reports_damaged_files_instead_of_failing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = self._bootstrapped(directory)
+            (project / "AGENTS.md").write_text(
+                f"{context_guard.AGENTS_END}\n{context_guard.AGENTS_START}\n", encoding="utf-8")
+            (project / ".claude" / "settings.json").write_text("// ours\n{}\n", encoding="utf-8")
+            (project / ".gemini" / "settings.json").write_text('{"hooks": []}', encoding="utf-8")
+            self.assertIn("damaged", self._check(directory, project, "AGENTS.md instructions")["detail"])
+            self.assertIn("not plain JSON", self._check(directory, project, "Claude Code hooks")["detail"])
+            self.assertEqual(self._check(directory, project, "Gemini CLI hooks")["status"], "info")
+            (project / "AGENTS.md").write_bytes(b"\xff\xfe")
+            self.assertIn("not saved as UTF-8", self._check(directory, project, "AGENTS.md instructions")["detail"])
+
+    @unittest.skipUnless(SYMLINKS, "symlinks are not available to this user")
+    def test_broken_skill_link_inside_a_project_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = self._bootstrapped(directory)
+            (project / ".claude" / "skills").mkdir()
+            os.symlink(project / "gone", project / ".claude" / "skills" / "context-guardian")
+            check = self._check(directory, project, "Skill link in this project")
+            self.assertIn(".claude/skills/context-guardian", check["detail"])
+            findings = context_guard.upgrade_project(project, dry_run=True)["findings"]
+            self.assertIn("broken-skill-link", [f["code"] for f in findings])
+
+    def test_doctor_shows_what_the_environment_hides(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            for value, status in (('["private"]', "info"), ("private", "fail")):
+                with mock.patch.dict(os.environ, {context_guard.PROTECTED_PARTS_VARIABLE: value}):
+                    report = installer.run_doctor(Path(directory), PACKAGE_ROOT, None)
+                check = next(c for c in report["checks"] if c["check"] == "Hidden files")
+                self.assertEqual(check["status"], status)
+                self.assertIn("private", check["detail"])
+
+
 class ProjectRemovalTests(unittest.TestCase):
+    def test_cleaning_one_application_keeps_the_skill_for_the_others(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve() / "home"
+            (home / ".claude").mkdir(parents=True)
+            project = Path(directory).resolve() / "app"
+            (project / "src" / "auth").mkdir(parents=True)
+            (project / "src" / "auth" / "login.ts").write_text("export const a = 1;\n", encoding="utf-8")
+            entry = home / ".claude/skills/context-guardian"
+            self.assertEqual(run_cli(home, "install", "--yes").returncode, 0)
+            context_guard.bootstrap_project(project)
+            runs = project / ".app-context" / "runs"
+            context_guard.begin_run(project, session_id="s")
+            (runs / "session_s_0.json").write_text("{}", encoding="utf-8")
+            (runs / "notes_session_s_0.json").write_text("{}", encoding="utf-8")
+            (project / ".app-context" / "findings.json").write_text("{}", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"CONTEXT_GUARDIAN_CONFIG_DIR": str(home / "config")}):
+                issue = [{"code": "x", "paths": ["a"]}]
+                for application in (project, project.parent / "other"):
+                    context_guard.queue_findings(application, issue)
+                ours, others = (context_guard.findings_path(p) for p in (project, project.parent / "other"))
+                self.assertTrue(ours.is_file())
+                done = run_cli(home, "uninstall", "--project", str(project), "--yes")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertFalse(ours.exists())
+            self.assertTrue(others.is_file())
+            self.assertTrue(entry.exists())
+            self.assertFalse((project / "AGENTS.md").exists())
+            # Without the .gitignore block these would end up in a commit.
+            self.assertEqual(sorted(p.name for p in (project / ".app-context").iterdir()),
+                             ["features", "invariants", "profile.json"])
+
+            both = run_cli(home, "uninstall", "--project", str(project), "--all", "--yes")
+            self.assertEqual(both.returncode, 0, both.stderr)
+            self.assertFalse(os.path.lexists(entry))
+
+    def test_only_records_are_deleted_from_the_runs_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve()
+            runs = project / ".app-context" / "runs"
+            runs.mkdir(parents=True)
+            for name in ("run-1.json", "mine.txt"):
+                (runs / name).write_text("{}", encoding="utf-8")
+            installer.apply_project_removal(project, installer.plan_project_removal(project))
+            self.assertEqual([p.name for p in runs.iterdir()], ["mine.txt"])
+
     def test_uninstall_project_removes_only_context_guardian_material(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory) / "home"
