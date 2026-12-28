@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import functools
 import hashlib
 import fnmatch
 import functools
@@ -1971,10 +1972,15 @@ def impact_application_map(
     }
 
 
+@functools.lru_cache(maxsize=4096)
+def _path_pattern(pattern: str) -> re.Pattern[str]:
+    # `**/` also stands for no folder at all: `**/*.ts` covers `App.ts`.
+    marked = re.sub(r"(?<![^/])(?:\*\*/)+", "\0", pattern.replace("\\", "/"))
+    return re.compile(fnmatch.translate(marked).replace("\0", "(?:.*/)?"))
+
+
 def path_matches(path: str, pattern: str) -> bool:
-    normalized_path = path.replace("\\", "/")
-    normalized_pattern = pattern.replace("\\", "/")
-    return fnmatch.fnmatchcase(normalized_path, normalized_pattern)
+    return _path_pattern(pattern).match(path.replace("\\", "/")) is not None
 
 
 DISALLOWED_COMMAND_PATTERNS = [
@@ -5101,7 +5107,9 @@ def compact_report(
         "quick_commands": quick_cmds,
         "validation_level": validation_level,
         "validation_plan": validation_plan,
-        "coverage_gap": bool(files and not selected_features),
+        # Only source code is expected to belong to a feature; a README, a settings
+        # file or what Context Guardian wrote itself is not a gap.
+        "coverage_gap": bool(source_files(files) and not selected_features),
     }
 
     if also_depends_on:
@@ -5590,16 +5598,17 @@ def evaluate_issues(
         )
         coverage_gaps.append({"code": "missing-profile", "paths": delta_files[:REPORT_PATH_LIMIT]})
     elif report and report.get("coverage_gap"):
+        unmapped = source_files(delta_files)
         issues.append(
             {
                 "code": "unmapped-change",
                 "severity": "warning",
                 "message": "Task changes are not covered by any feature triggers or map nodes",
-                "paths": delta_files[:REPORT_PATH_LIMIT],
+                "paths": unmapped[:REPORT_PATH_LIMIT],
                 "action": "Inspect affected files directly or update feature triggers.",
             }
         )
-        coverage_gaps.append({"code": "unmapped-change", "paths": delta_files[:REPORT_PATH_LIMIT]})
+        coverage_gaps.append({"code": "unmapped-change", "paths": unmapped[:REPORT_PATH_LIMIT]})
 
     if report:
         for plan_item in report.get("validation_plan", []):

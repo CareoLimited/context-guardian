@@ -3779,5 +3779,33 @@ class IntentSelectionTests(unittest.TestCase):
         self.assertEqual(self._ids("rework the screens", ["screens", "api"]), ["screens"])
 
 
+
+class UnmappedSourceTests(unittest.TestCase):
+    def test_only_source_code_is_expected_to_belong_to_a_feature(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            run_id = context_guard.begin_run(project)["run_id"]
+            _write(project, {"README.md": "Hello.\n", "package.json": "{}\n"})
+            context_guard.install_runtime_hooks(project)
+            context_guard.merge_codex_instructions(project)
+            self.assertEqual(context_guard.finish_run(project, run_id)["issues"], [])
+            _write(project, {"src/index.ts": "export {};\n"})
+            issue = context_guard.finish_run(project, run_id)["issues"][0]
+            self.assertEqual((issue["code"], issue["paths"]), ("unmapped-change", ["src/index.ts"]))
+
+    def test_double_star_also_stands_for_no_folder(self) -> None:
+        for path, pattern, expected in (
+            ("App.tsx", "**/*.tsx", True),
+            ("src/deep/App.tsx", "**/*.tsx", True),
+            ("src/NotificationBell.tsx", "src/**/Notification*.tsx", True),
+            ("src/a/b/NotificationBell.tsx", "src/**/Notification*.tsx", True),
+            ("srcNotificationBell.tsx", "src/**/Notification*.tsx", False),
+            ("src/auth/login.ts", "src/auth/**", True),
+            ("src/authority.ts", "src/auth/**", False),
+            ("main.py", "**/**/main.py", True),
+            ("foobar", "foo**/bar", False),
+        ):
+            with self.subTest(path=path, pattern=pattern):
+                self.assertEqual(context_guard.path_matches(path, pattern), expected)
 if __name__ == "__main__":
     unittest.main()
