@@ -77,6 +77,16 @@ def clear_session_run_mapping(project: Path, session_id: str) -> None:
         pass
 
 
+def _begin_turn(project: Path, runtime: str, session_id: str, turn_id: str | None) -> dict[str, Any]:
+    """Start a run. A turn that was interrupted never reached its check: go on with its run."""
+    resumed = context_guard.resume_run(
+        project, load_session_run_mapping(project, session_id), session_id=session_id, turn_id=turn_id
+    )
+    return resumed or context_guard.begin_run(
+        project, runtime=runtime, session_id=session_id, turn_id=turn_id
+    )
+
+
 def _notes_filename(session_id: str) -> str:
     return "notes_" + _safe_session_filename(session_id)
 
@@ -112,7 +122,30 @@ def _take_turn_note(project: Path, session_id: str, finish_res: dict[str, Any]) 
         project, context_guard.RUNS_RELATIVE_PATH / _notes_filename(session_id)
     )
     _write_json_atomic(path, state)
-    return context_guard.turn_note(project, features, finish_res.get("also_affected_features", []), edited)
+    note = context_guard.turn_note(project, features, finish_res.get("also_affected_features", []), edited)
+    return f"{note}\n{context_guard.SHARED_FOLDER_NOTE}" if finish_res.get("other_sessions") else note
+
+
+def _unverified_result(project: Path, session_id: str, run_id: str, finish_res: dict[str, Any]) -> dict[str, Any]:
+    """The check itself was impossible: the person hears it, once per session and cause.
+
+    Nothing the agent does would change it, so the turn is not held up.
+    """
+    result = {
+        "decision": "allow",
+        "run_id": run_id,
+        "run_status": finish_res["run_status"],
+        "summary": finish_res["summary"],
+    }
+    name = _notes_filename(session_id)
+    state = _load_session_file(project, name)
+    if state.get("unverified") != finish_res["unverified"]:
+        state["unverified"] = finish_res["unverified"]
+        _write_json_atomic(
+            context_guard.project_write_path(project, context_guard.RUNS_RELATIVE_PATH / name), state
+        )
+        result["systemMessage"] = f"Context Guardian: {finish_res['summary']}"
+    return result
 
 
 def _set_pending_note(project: Path, session_id: str, note: str | None) -> str | None:
@@ -127,6 +160,12 @@ def _set_pending_note(project: Path, session_id: str, note: str | None) -> str |
             context_guard.project_write_path(project, context_guard.RUNS_RELATIVE_PATH / name), state
         )
     return pending if isinstance(pending, str) else None
+
+
+def _one_line(text: Any, limit: int) -> str:
+    """File names and import paths come from the repository: no line breaks, no essays."""
+    line = " ".join("".join(char if char.isprintable() else " " for char in str(text)).split())
+    return line if len(line) <= limit else line[: limit - 3] + "..."
 
 
 def _findings_context(project: Path) -> str | None:
@@ -148,9 +187,9 @@ def _findings_context(project: Path) -> str | None:
         f"Context Guardian found {drained['count']} issue(s) while you were working:"
     ]
     for issue in drained["findings"][:10]:
-        paths = ", ".join(issue.get("paths", [])[:5])
+        paths = ", ".join(_one_line(path, 120) for path in issue.get("paths", [])[:5])
         lines.append(
-            f"- [{issue.get('severity', 'warning')}] {issue.get('message', '')}"
+            f"- [{issue.get('severity', 'warning')}] {_one_line(issue.get('message', ''), 300)}"
             + (f" ({paths})" if paths else "")
         )
     lines.append(drained["agent_instruction"])
@@ -197,6 +236,7 @@ def _preflight_context(project: Path, payload: dict[str, Any]) -> str | None:
         "matched_features": report.get("matched_features", []),
         "candidate_files": report.get("candidate_files", []),
         "read": report.get("read", []),
+        **({"note": report["note"]} if "note" in report else {}),
         "validation_plan": report.get("validation_plan", []),
     }
     return "Context Guardian preflight: " + json.dumps(
@@ -292,9 +332,7 @@ def handle_claude_code_event(
     turn_id = payload.get("turn_id") or payload.get("turnId")
 
     if event in ("UserPromptSubmit", "start", "begin"):
-        res = context_guard.begin_run(
-            project, runtime="claude-code", session_id=session_id, turn_id=turn_id
-        )
+        res = _begin_turn(project, "claude-code", session_id, turn_id)
         save_session_run_mapping(project, session_id, res["run_id"])
         result: dict[str, Any] = {
             "decision": "allow",
@@ -323,6 +361,9 @@ def handle_claude_code_event(
 
         if finish_res["decision"] == "retry":
             return _retry_result(run_id, finish_res, "block")
+        if finish_res["decision"] == "error":
+            clear_session_run_mapping(project, session_id)
+            return _unverified_result(project, session_id, run_id, finish_res)
 
         # One note per turn at most: the Stop that follows it finds `noted` set.
         noted = _load_session_file(project, _safe_session_filename(session_id)).get("noted")
@@ -356,9 +397,7 @@ def handle_gemini_cli_event(
     turn_id = payload.get("turn_id") or payload.get("turnId")
 
     if event in ("BeforeAgent", "start", "begin"):
-        res = context_guard.begin_run(
-            project, runtime="gemini-cli", session_id=session_id, turn_id=turn_id
-        )
+        res = _begin_turn(project, "gemini-cli", session_id, turn_id)
         save_session_run_mapping(project, session_id, res["run_id"])
         result: dict[str, Any] = {
             "status": "ok",
@@ -392,6 +431,8 @@ def handle_gemini_cli_event(
             return _retry_result(run_id, finish_res, "deny")
 
         clear_session_run_mapping(project, session_id)
+        if finish_res["decision"] == "error":
+            return _unverified_result(project, session_id, run_id, finish_res)
         note = _take_turn_note(project, session_id, finish_res)
         if finish_res["decision"] != "allow":
             return _report_result(run_id, finish_res, "deny", note)

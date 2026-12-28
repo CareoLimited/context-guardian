@@ -14,6 +14,7 @@ os.environ.setdefault("GIT_AUTHOR_EMAIL", "tests@example.invalid")
 os.environ.setdefault("GIT_COMMITTER_NAME", "Context Guardian Tests")
 os.environ.setdefault("GIT_COMMITTER_EMAIL", "tests@example.invalid")
 os.environ.setdefault("GIT_CONFIG_GLOBAL", os.devnull)
+os.environ["CONTEXT_GUARDIAN_CONFIG_DIR"] = tempfile.mkdtemp(prefix="cg-test-config-")
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "context-guardian" / "scripts"

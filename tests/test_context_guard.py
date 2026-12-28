@@ -1369,6 +1369,31 @@ class WatcherTests(unittest.TestCase):
             self.assertEqual(context_guard.drain_findings(project)["count"], 1)
             self.assertEqual(context_guard.drain_findings(project)["count"], 0)
 
+    def test_a_problem_that_was_solved_and_returns_is_news(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = self._project(directory)
+            stray = project / "src" / "unmapped.ts"
+            for _ in range(2):
+                stray.write_text("export const b = 1;\n")
+                self.assertEqual(context_guard.scan_once(project)["new_count"], 1)
+                self.assertEqual(context_guard.drain_findings(project)["count"], 1)
+                stray.unlink()
+                context_guard.scan_once(project)
+            # Solved before anyone heard of it: nothing left to say.
+            stray.write_text("export const b = 1;\n")
+            context_guard.scan_once(project)
+            stray.unlink()
+            self.assertEqual(context_guard.scan_once(project)["pending_count"], 0)
+            self.assertEqual(context_guard.drain_findings(project)["count"], 0)
+
+    def test_the_queue_is_not_kept_in_the_project(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = self._project(directory)
+            (project / "src" / "unmapped.ts").write_text("export const b = 1;\n")
+            context_guard.scan_once(project)
+            self.assertFalse((project / ".app-context" / "findings.json").exists())
+            self.assertEqual(context_guard.drain_findings(project)["count"], 1)
+
     def test_peek_does_not_consume(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             project = self._project(directory)
@@ -2248,15 +2273,6 @@ class SymlinkEscapeTests(unittest.TestCase):
                 context_guard.merge_codex_instructions(project)
             self.assertEqual(sorted(p.name for p in outside.iterdir()), ["keep.json"])
 
-    def test_symlinked_findings_queue_is_refused(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            project, outside = self._project(directory)
-            os.symlink(outside / "findings.json", project / ".app-context" / "findings.json")
-            issue = {"code": "x", "severity": "warning", "message": "m", "paths": [], "action": "a"}
-            with self.assertRaises(context_guard.MapError):
-                context_guard.queue_findings(project, [issue])
-            self.assertFalse((outside / "findings.json").exists())
-
     def test_links_that_stay_inside_the_project_still_work(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             project, _ = self._project(directory)
@@ -2844,6 +2860,224 @@ class ScriptSafetyTests(unittest.TestCase):
             _write(project, {"package.json": json.dumps({"scripts": {"lint": "eslint . --fix"}})})
             report = context_guard.compact_report(project, profile, ["src/checkout/pay.ts"])
             self.assertEqual(report["validation_plan"][0]["safety"]["tier"], "requires-approval")
+
+
+class UnknownChangesTests(unittest.TestCase):
+    """When git does not answer, the result says so instead of "no issue"."""
+
+    def test_folder_without_git(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve()
+            _write(project, {".app-context/profile.json": json.dumps(_shop_profile()), "src/checkout/pay.ts": "a\n",
+                             ".app-context/invariants/product.md": "Rule.\n"})
+            run = context_guard.begin_run(project)
+            self.assertIn("cannot be checked", run["warning"])
+            _write(project, {"src/checkout/pay.ts": "b\n"})
+            finish = context_guard.finish_run(project, run["run_id"])
+            self.assertEqual((finish["decision"], finish["run_status"]), ("error", "UNVERIFIED"))
+            self.assertIn("not a git repository", finish["unverified"])
+            self.assertNotIn("no actionable issue", finish["summary"])
+            # What does not depend on git is still checked.
+            _write(project, {".app-context/invariants/product.md": "\n"})
+            finish = context_guard.finish_run(project, run["run_id"])
+            self.assertEqual(finish["decision"], "report")
+            self.assertIn("were not checked", finish["summary"])
+            for command in ("inspect", "check-twins", "scan"):
+                proc = subprocess.run([sys.executable, str(MODULE_PATH), command, "--project", str(project)],
+                                      stdout=subprocess.PIPE, text=True)
+                self.assertEqual((proc.returncode, json.loads(proc.stdout)["status"]), (2, "error"), command)
+
+    def test_git_that_breaks_or_disappears_during_the_task(self) -> None:
+        for breaks in ("repository", "program"):
+            with self.subTest(breaks=breaks), tempfile.TemporaryDirectory() as directory:
+                project = _shop(directory)
+                run_id = context_guard.begin_run(project)["run_id"]
+                _write(project, {"src/checkout/pay.ts": "b\n"})
+                if breaks == "repository":
+                    (project / ".git" / "HEAD").unlink()
+                    finish = context_guard.finish_run(project, run_id)
+                else:
+                    with mock.patch.dict(os.environ, {"PATH": directory}):
+                        finish = context_guard.finish_run(project, run_id)
+                self.assertEqual(finish["decision"], "error")
+
+    def test_staged_files_before_the_first_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve()
+            _write(project, {".app-context/profile.json": json.dumps(_shop_profile()),
+                             "src/checkout/pay.ts": "a\n", "src/checkout/tax.ts": "a\n"})
+            _init_repo(project)
+            _git(project, "add", ".")
+            self.assertEqual(context_guard.changed_files(project, None), ["src/checkout/pay.ts", "src/checkout/tax.ts"])
+            baseline = context_guard.capture_baseline(project)
+            self.assertEqual(context_guard.compute_task_delta(project, baseline), [])
+            _write(project, {"src/checkout/pay.ts": "b\n", "src/checkout/new.ts": "b\n"})
+            _git(project, "add", ".")
+            changed = ["src/checkout/new.ts", "src/checkout/pay.ts"]
+            self.assertEqual(context_guard.compute_task_delta(project, baseline), changed)
+            _git(project, "commit", "-q", "-m", "first")
+            self.assertEqual(context_guard.compute_task_delta(project, baseline), changed)
+
+    def test_edit_undone_or_only_committed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            original = (project / "src/checkout/pay.ts").read_text(encoding="utf-8")
+            _write(project, {"src/checkout/pay.ts": "mine\n", "src/profile/settings.ts": "mine\n"})
+            baseline = context_guard.capture_baseline(project)
+            _write(project, {"src/checkout/pay.ts": original})
+            _git(project, "commit", "-q", "-a", "-m", "task")
+            self.assertEqual(context_guard.compute_task_delta(project, baseline), ["src/checkout/pay.ts"])
+
+
+class FinishCostTests(unittest.TestCase):
+    def test_every_file_is_read_once_to_compare_it_with_the_map(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            for text, passes in ((None, 1), ("export function saveCard() { return 1; }\n", 1)):
+                run_id = context_guard.begin_run(project)["run_id"]
+                if text:
+                    _write(project, {"src/checkout/pay.ts": text})
+                with mock.patch.object(context_guard, "check_map_freshness",
+                                       wraps=context_guard.check_map_freshness) as compared:
+                    finish = context_guard.finish_run(project, run_id)
+                self.assertEqual(compared.call_count, passes)
+                self.assertEqual((finish["decision"], finish["coverage_gaps"]), ("allow", []))
+
+
+class LifecycleFolderTests(unittest.TestCase):
+    def _cli(self, *args: str) -> tuple[int, dict]:
+        proc = subprocess.run([sys.executable, str(MODULE_PATH), *args], stdout=subprocess.PIPE, text=True)
+        return proc.returncode, json.loads(proc.stdout)
+
+    def test_a_task_started_in_a_subfolder_belongs_to_the_application(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            folder = project / "src" / "checkout"
+            _, begin = self._cli("begin", "--project", str(folder))
+            self.assertEqual(begin["project"], str(project))
+            self.assertFalse((folder / ".app-context").exists())
+            _write(project, {"src/profile/settings.ts": "export const a = 1;\n"})
+            for command in ("status", "finish", "abort"):
+                code, result = self._cli(command, "--project", str(folder), "--run", begin["run_id"])
+                self.assertEqual((code, result["run_id"]), (0, begin["run_id"]), command)
+                if command == "finish":
+                    self.assertEqual(result["changed_files"], ["src/profile/settings.ts"])
+
+    def test_a_folder_without_a_profile_gets_advice_and_no_files(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            code, result = self._cli("begin", "--project", directory)
+            self.assertEqual(code, 2)
+            self.assertIn("bootstrap", result["error"])
+            self.assertEqual(os.listdir(directory), [])
+
+
+class SharedFolderTests(unittest.TestCase):
+    def _finish_with(self, project: Path, other: str | None, first: bool = False, idle: float = 0) -> dict:
+        def begin_other() -> None:
+            if other:
+                run = context_guard.begin_run(project, session_id=other)["run_id"]
+                stamp = time.time() - idle
+                os.utime(project / ".app-context/runs" / f"{run}.json", (stamp, stamp))
+
+        if first:
+            begin_other()
+            time.sleep(0.02)
+        run_id = context_guard.begin_run(project, session_id="mine")["run_id"]
+        if not first:
+            begin_other()
+        _write(project, {f"docs/{other}{first}{idle}.ts": "export const a = 1;\n"})
+        return context_guard.finish_run(project, run_id)
+
+    def test_changes_may_come_from_another_open_session(self) -> None:
+        for first in (True, False):
+            with self.subTest(first=first), tempfile.TemporaryDirectory() as directory:
+                finish = self._finish_with(_shop(directory), "other", first)
+                self.assertEqual(finish["decision"], "report")
+                self.assertIn("Another session", finish["summary"])
+
+    def test_no_such_note_for_a_session_alone_or_long_gone(self) -> None:
+        for other, first, idle in ((None, False, 0), ("mine", False, 0), ("other", True, 13 * 3600)):
+            with self.subTest(other=other), tempfile.TemporaryDirectory() as directory:
+                finish = self._finish_with(_shop(directory), other, first, idle)
+                self.assertEqual(finish["decision"], "report")
+                self.assertNotIn("Another session", finish["summary"])
+
+
+class ProfilePathTests(unittest.TestCase):
+    def test_references_outside_the_project_are_refused(self) -> None:
+        for path in ("../../../../.ssh/id_rsa", "docs/../../secret.md", "/etc/passwd", "~/.ssh/id_rsa", "$HOME/.netrc",
+                     "C:\\Users\\x\\key", "..\\key"):
+            for place in ("global_invariants", "references", "invariants"):
+                profile = _shop_profile()
+                (profile if place == "global_invariants" else profile["features"][0])[place] = [path]
+                with self.subTest(path=path, place=place), self.assertRaises(context_guard.ProfileError):
+                    context_guard.validate_profile(profile)
+        profile = _shop_profile()
+        profile["global_invariants"] = ["./docs/rules.md", "docs/a/../rules.md", ".app-context/invariants/~old.md"]
+        context_guard.validate_profile(profile)
+
+    @unittest.skipUnless(SYMLINKS, "symlinks are not available to this user")
+    def test_a_link_out_of_the_project_is_not_handed_to_the_agent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as outside:
+            project = _shop(directory)
+            note = ".app-context/features/checkout.md"
+            (Path(outside) / "key").write_text("secret", encoding="utf-8")
+            (project / note).unlink()
+            os.symlink(Path(outside) / "key", project / note)
+            profile = context_guard.load_profile(project)
+            for report in (context_guard.compact_report(project, profile, ["src/checkout/pay.ts"]),
+                           context_guard.route_task_intent(project, profile, "checkout total")):
+                self.assertEqual(report["read"], [".app-context/invariants/product.md"])
+                self.assertEqual(report["read_outside_project"], [note])
+
+    def test_a_rule_written_with_a_leading_dot_is_still_a_rule(self) -> None:
+        for spelling in ("./docs/rules.md", "docs//rules.md", "docs\\rules.md"):
+            with self.subTest(spelling=spelling), tempfile.TemporaryDirectory() as directory:
+                project = _shop(directory)
+                profile = _shop_profile()
+                profile["features"][0]["invariants"] = [spelling]
+                _write(project, {".app-context/profile.json": json.dumps(profile), "docs/rules.md": "Rule.\n"})
+                _git(project, "add", ".")
+                _git(project, "commit", "-q", "-m", "rules")
+                run_id = context_guard.begin_run(project)["run_id"]
+                _write(project, {"docs/rules.md": "\n"})
+                finish = context_guard.finish_run(project, run_id)
+                self.assertIn("context-files-changed", _codes(finish))
+                self.assertEqual(finish["context_files"][0]["kind"], "rule")
+
+
+class IntentSelectionTests(unittest.TestCase):
+    def _route(self, intent: str, features: list[str] = ["checkout", "profile", "search", "settings", "chat"]) -> dict:
+        profile = {"schema_version": 1, "app_id": "x", "display_name": "X", "features": [
+            {"id": name, "triggers": [f"app/{name}/**"], "references": [f".app-context/features/{name}.md"]}
+            for name in features]}
+        with tempfile.TemporaryDirectory() as directory:
+            return context_guard.route_task_intent(Path(directory), profile, intent)
+
+    def _ids(self, *args) -> list[str]:
+        return [feature["id"] for feature in self._route(*args)["matched_features"]]
+
+    def test_words_every_feature_has_select_nothing(self) -> None:
+        self.assertEqual(self._ids("Fix the crash in the app when search is empty"), ["search"])
+        self.assertEqual(self._ids("Make the app faster"), [])
+        self.assertEqual(self._ids("tidy mobile code", ["mobile-chat", "mobile-search"]), [])
+
+    def test_only_the_best_few_are_selected(self) -> None:
+        self.assertEqual(len(self._ids("checkout profile search settings chat")), 3)
+
+    def test_no_match_is_said(self) -> None:
+        report = self._route("Ödeme ekranındaki hatayı düzelt")
+        self.assertEqual(report["matched_features"], [])
+        self.assertIn("No feature matches", report["note"])
+        self.assertNotIn("note", self._route("search"))
+
+    def test_letters_outside_english(self) -> None:
+        self.assertEqual(self._ids("Ödeme ekranını düzelt", ["odeme", "arama"]), ["odeme"])
+        self.assertEqual(self._ids("ARAMA İyileştir", ["odeme", "arama"]), ["arama"])
+
+    def test_a_feature_named_with_a_common_word_can_still_be_meant(self) -> None:
+        self.assertEqual(self._ids("rework the screens", ["screens", "api"]), ["screens"])
+
 
 if __name__ == "__main__":
     unittest.main()

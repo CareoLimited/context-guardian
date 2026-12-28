@@ -55,6 +55,10 @@ Each feature requires:
 - `triggers`: repository-relative glob patterns matched against changed files;
 - `references`: focused Markdown files an agent reads when the feature is selected.
 
+Paths in `references`, `invariants` and `global_invariants` must stay inside the project: a
+path that starts with `../`, `/`, `~`, `$` or a drive letter makes the profile invalid. A file
+that is a link out of the project is left out of `read` and listed in `read_outside_project`.
+
 Optional feature fields:
 
 - `depends_on`: array of other feature IDs this feature depends on; selected features

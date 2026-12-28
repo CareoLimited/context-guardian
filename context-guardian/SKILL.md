@@ -59,7 +59,8 @@ For tasks that change application code (skip for text, comment or docs-only edit
 With hooks installed (Claude Code, Gemini CLI) steps 1 and 4 run automatically.
 If the command is missing, tell the user and continue without it.
 
-1. `context-guardian begin --project <path>` — keep the `run_id`.
+1. `context-guardian begin --project <path>` — keep the `run_id`. A folder inside the
+   application works too; `project` in the answer is the application it found.
 2. Before editing, read `.app-context/invariants/product.md` and the feature note that
    covers the files you will change; `triggers` in `.app-context/profile.json` maps files
    to notes.
@@ -78,6 +79,8 @@ If the command is missing, tell the user and continue without it.
    - `report` with `user_action_required`: describe the findings to the user in plain
      language and ask before changing anything. Never repair a reported warning unasked,
      and never present an unresolved result as clean.
+   - `error`: git could not tell what changed, so nothing was checked. Tell the user that,
+     and why, in one sentence.
 5. Run the profile's quick or full validation commands in proportion to the change risk.
    Only `safe`-tier commands may run without asking (see `inspect-safety --project`, which
    also reads package.json scripts). Never run

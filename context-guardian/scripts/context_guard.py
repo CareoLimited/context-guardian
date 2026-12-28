@@ -7,6 +7,7 @@ import argparse
 import ast
 import hashlib
 import fnmatch
+import functools
 import glob
 import json
 import os
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -50,6 +52,9 @@ CLI_COMMAND = "context-guardian"
 # per prompt for the life of the project.
 RUN_RETENTION_SECONDS = 14 * 24 * 3600
 RUN_RECORD_LIMIT = 500
+RUN_ID_PATTERN = re.compile(r"^run-[a-zA-Z0-9_-]+$")
+# An unfinished run older than this belongs to work nobody is doing any more.
+OPEN_RUN_SECONDS = 12 * 3600
 MAX_INDEXED_SOURCE_BYTES = 2_000_000
 # Untracked files are fingerprinted at the start of every turn. A file past these
 # limits is compared by size and modification time instead of by content.
@@ -212,6 +217,14 @@ class LifecycleError(ValueError):
     """Raised when task baseline, run state, or lifecycle operation fails."""
 
 
+class GitError(LifecycleError):
+    """Git did not answer, so what changed is unknown. Never the same as "nothing changed"."""
+
+    def __init__(self, message: str, returncode: int | None = None) -> None:
+        super().__init__(message)
+        self.returncode = returncode
+
+
 def require_string(value: Any, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ProfileError(f"{field} must be a non-empty string")
@@ -225,6 +238,36 @@ def require_string_list(value: Any, field: str, *, allow_empty: bool = True) -> 
     for item in value:
         require_string(item, f"{field}[]")
     return value
+
+
+def _leads_outside(path: str) -> bool:
+    """Whether a path in a profile is, by its text alone, not inside the project."""
+    normalized = _normalized_path(path.strip())
+    return normalized in ("..", "~") or bool(re.match(r"(\.\./|/|~[^/]*/|\$|[A-Za-z]:)", normalized))
+
+
+def require_project_paths(value: Any, field: str, *, allow_empty: bool = True) -> None:
+    for item in require_string_list(value, field, allow_empty=allow_empty):
+        if _leads_outside(item):
+            raise ProfileError(f"{field} must stay inside the project: {item}")
+
+
+def split_by_location(project: Path, references: set[str]) -> tuple[list[str], list[str]]:
+    """References that stay in the project, and those a symlink leads out of it.
+
+    An agent is told to read these files, so the repository must not be able to
+    point it at a file of the person using it.
+    """
+    root = project.expanduser().resolve()
+    inside: list[str] = []
+    outside: list[str] = []
+    for reference in sorted(references):
+        try:
+            (root / reference).resolve().relative_to(root)
+            inside.append(reference)
+        except (ValueError, OSError, RuntimeError):
+            outside.append(reference)
+    return inside, outside
 
 
 def validate_profile(profile: dict[str, Any]) -> None:
@@ -251,8 +294,10 @@ def validate_profile(profile: dict[str, Any]) -> None:
             raise ProfileError(f"duplicate feature id: {feature_id}")
         seen.add(feature_id)
         require_string_list(feature.get("triggers"), f"{prefix}.triggers", allow_empty=False)
-        require_string_list(feature.get("references"), f"{prefix}.references", allow_empty=False)
-        for optional in ("invariants", "validation", "depends_on"):
+        require_project_paths(feature.get("references"), f"{prefix}.references", allow_empty=False)
+        if "invariants" in feature:
+            require_project_paths(feature["invariants"], f"{prefix}.invariants")
+        for optional in ("validation", "depends_on"):
             if optional in feature:
                 require_string_list(feature[optional], f"{prefix}.{optional}")
 
@@ -264,7 +309,7 @@ def validate_profile(profile: dict[str, Any]) -> None:
                 raise ProfileError(f"features[{index}].depends_on cannot depend on itself: {dep}")
 
     if "global_invariants" in profile:
-        require_string_list(profile["global_invariants"], "global_invariants")
+        require_project_paths(profile["global_invariants"], "global_invariants")
     if "intentional_differences" in profile:
         require_string_list(profile["intentional_differences"], "intentional_differences")
     if "stacks" in profile:
@@ -305,18 +350,46 @@ def load_profile(project: Path) -> dict[str, Any]:
     return value
 
 
-def git_output(project: Path, args: list[str]) -> list[str]:
-    process = subprocess.run(
-        ["git", "-C", str(project), "-c", "core.quotePath=false", *args],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        encoding="utf-8",
-        errors="replace",
-    )
+def _git_lines(project: Path, args: list[str]) -> list[str]:
+    """Output lines of a git command; a failure is raised, never an empty answer."""
+    try:
+        process = subprocess.run(
+            ["git", "-C", str(project), "-c", "core.quotePath=false", *args],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as exc:
+        raise GitError(f"git could not be started: {exc}") from exc
     if process.returncode != 0:
-        return []
+        said = process.stderr.strip().splitlines()
+        raise GitError(said[0][:300] if said else f"git {args[0]} failed", process.returncode)
     return [line.strip() for line in process.stdout.splitlines() if line.strip()]
+
+
+def git_output(project: Path, args: list[str]) -> list[str]:
+    """For details that may be missing. What decides a result uses `_git_lines`."""
+    try:
+        return _git_lines(project, args)
+    except GitError:
+        return []
+
+
+def _head_commit(project: Path) -> str | None:
+    """The current commit; None in a repository that has none yet."""
+    try:
+        return _git_lines(project, ["rev-parse", "--verify", "--quiet", "HEAD"])[0]
+    except GitError as error:
+        if error.returncode == 1:
+            return None
+        raise
+
+
+def _git_dirty_paths(project: Path, head: str | None) -> list[str]:
+    """Tracked files that differ from the last commit; before the first one, all that are staged."""
+    return _git_changed_paths(project, "HEAD") if head else _git_lines(project, ["ls-files", "--cached"])
 
 
 def _git_changed_paths(project: Path, *revisions: str) -> list[str]:
@@ -326,22 +399,28 @@ def _git_changed_paths(project: Path, *revisions: str) -> list[str]:
     match a profile when the application lives in a subdirectory. Rename
     detection is off because it reports only the new name of a moved file.
     """
-    return git_output(project, ["diff", "--name-only", "--no-renames", "--relative", *revisions])
+    return _git_lines(project, ["diff", "--name-only", "--no-renames", "--relative", *revisions])
 
 
-def _protected_path(path: str | Path) -> bool:
-    """One lexical discovery rule; project tokens are supplied by its wrapper."""
-    parts = Path(str(path).replace("\\", "/")).parts
+@functools.lru_cache(maxsize=8)
+def _protected_tokens(value: str) -> tuple[str, ...]:
     try:
-        tokens = json.loads(os.environ.get("CONTEXT_GUARD_PROTECTED_COMPONENT_SUBSTRINGS", "[]"))
+        tokens = json.loads(value)
     except ValueError:
         tokens = None
     if not isinstance(tokens, list) or any(not isinstance(x, str) or not x for x in tokens):
         raise MapError(
             "CONTEXT_GUARD_PROTECTED_COMPONENT_SUBSTRINGS must be a JSON list of non-empty strings"
         )
+    return tuple(token.casefold() for token in tokens)
+
+
+def _protected_path(path: str | Path) -> bool:
+    """One lexical discovery rule; project tokens are supplied by its wrapper."""
+    parts = Path(str(path).replace("\\", "/")).parts
+    tokens = _protected_tokens(os.environ.get("CONTEXT_GUARD_PROTECTED_COMPONENT_SUBSTRINGS", "[]"))
     return any(part.casefold() == ".app-context" or
-               any(token.casefold() in part.casefold() for token in tokens) for part in parts)
+               any(token in part.casefold() for token in tokens) for part in parts)
 
 
 def _safe_repository_path(project: Path, relative: str) -> bool:
@@ -401,14 +480,15 @@ def _hash_file(path: Path) -> str | None:
 
 def changed_files(project: Path, base: str | None) -> list[str]:
     paths: set[str] = set()
+    head = _head_commit(project)
     if base:
         # A base starting with "-" would be read by git as an option
         # (`--output=<file>` writes a file).
         if base.startswith("-") or not re.match(r"^[\w./@^~{}:+-]+$", base):
             raise MapError(f"invalid --base revision: {base!r}")
         paths.update(_git_changed_paths(project, f"{base}...HEAD"))
-    paths.update(_git_changed_paths(project, "HEAD"))
-    paths.update(git_output(project, ["ls-files", "--others", "--exclude-standard"]))
+    paths.update(_git_dirty_paths(project, head))
+    paths.update(_git_lines(project, ["ls-files", "--others", "--exclude-standard"]))
     return sorted(path for path in paths if _is_task_relevant_path(path))
 
 
@@ -461,9 +541,10 @@ def _is_curated_context_path(path: str, profile: dict[str, Any] | None) -> bool:
 
 def _context_change(path: str, exists: bool, profile: dict[str, Any] | None) -> dict[str, str]:
     """A curated file that differs: which file, what happened, and what it is."""
-    rules = set(profile.get("global_invariants", [])) if profile else set()
+    listed = list((profile or {}).get("global_invariants", []))
     for feature in (profile or {}).get("features", []):
-        rules.update(feature.get("invariants", []))
+        listed.extend(feature.get("invariants", []))
+    rules = {_normalized_path(item) for item in listed}
     kind = "profile" if path == PROFILE_RELATIVE_PATH.as_posix() else (
         "rule" if path in rules or path.startswith(".app-context/invariants/") else "note"
     )
@@ -477,6 +558,11 @@ def _loaded_profile(project: Path) -> dict[str, Any] | None:
         return None
 
 
+def _normalized_path(path: str) -> str:
+    """`./docs/rules.md` and `docs\\rules.md` -> `docs/rules.md`, the way git writes it."""
+    return posixpath.normpath(path.replace("\\", "/"))
+
+
 def _profile_context_paths(profile: dict[str, Any] | None) -> set[str]:
     """Rules wherever the profile keeps them, and notes below `.app-context/`."""
     if not profile:
@@ -487,10 +573,10 @@ def _profile_context_paths(profile: dict[str, Any] | None) -> set[str]:
     for feature in features:
         rules.update(feature.get("invariants", []))
         notes.update(feature.get("references", []))
-    selected = rules | {note for note in notes if note.startswith(".app-context/")}
+    selected = rules | {note for note in notes if _normalized_path(note).startswith(".app-context/")}
     generated = (".app-context/runs/", ".app-context/generated/")
     return {
-        path for path in (posixpath.normpath(item.replace("\\", "/")) for item in selected)
+        path for path in map(_normalized_path, selected)
         if not path.startswith(("../", "/", *generated))
     }
 
@@ -529,7 +615,7 @@ def changed_context_files(project: Path, baseline: dict[str, Any]) -> list[dict[
 def uncommitted_context_files(project: Path, base: str | None = None) -> list[dict[str, str]]:
     """The same question answered from git, for commands without a baseline."""
     profile = _loaded_profile(project)
-    paths = set(_git_changed_paths(project, "HEAD"))
+    paths = set(_git_dirty_paths(project, _head_commit(project)))
     if base:
         paths.update(_git_changed_paths(project, f"{base}...HEAD"))
     return [
@@ -539,21 +625,24 @@ def uncommitted_context_files(project: Path, base: str | None = None) -> list[di
 
 
 def _git_file_inventory(project: Path) -> list[str] | None:
-    process = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(project),
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    try:
+        process = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(project),
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError:
+        return None  # git is not installed
     if process.returncode != 0:
         return None
     return sorted(
@@ -1334,8 +1423,8 @@ def write_application_map(
     )
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as temporary:
-            json.dump(data, temporary, ensure_ascii=False, separators=(",", ":"))
-            temporary.write("\n")
+            # `json.dump` writes piece by piece, many times slower for a large map.
+            temporary.write(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n")
         os.replace(temporary_name, destination)
     except BaseException:
         try:
@@ -1389,7 +1478,7 @@ def check_map_freshness(project: Path, map_data: dict[str, Any]) -> dict[str, An
         node["path"]: node.get("content_sha256")
         for node in map_data.get("nodes", [])
         if node.get("kind") == "file" and node.get("path")
-        and _safe_repository_path(project, node["path"])
+        and (node["path"] in current_files_set or _safe_repository_path(project, node["path"]))
     }
     mapped_files_set = set(mapped_file_nodes.keys())
 
@@ -1404,7 +1493,7 @@ def check_map_freshness(project: Path, map_data: dict[str, Any]) -> dict[str, An
         target_path = project / path_str
         if not target_path.exists():
             continue
-        current_sha = _sha256_file(target_path)
+        current_sha = _hash_file(target_path)  # `repository_files` has vetted the path
         if current_sha and mapped_file_nodes.get(path_str) and current_sha != mapped_file_nodes.get(path_str):
             modified_files.append(path_str)
 
@@ -1453,9 +1542,12 @@ def refresh_application_map(
     project: Path,
     existing_map: dict[str, Any],
     changed_paths: list[str] | None = None,
+    *,
+    freshness: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """`freshness` saves comparing every file again when the caller has just done so."""
     project = project.expanduser().resolve()
-    freshness = check_map_freshness(project, existing_map)
+    freshness = freshness or check_map_freshness(project, existing_map)
 
     if changed_paths is not None:
         target_changes = {p.replace("\\", "/") for p in changed_paths
@@ -2747,13 +2839,30 @@ def _inspect_command_safety(command: str, project: Path | None = None) -> dict[s
     }
 
 
+# Words that say nothing about which feature is meant: grammar, "fix the app", and
+# the folders every project has. English and Turkish, without accents.
+GENERIC_INTENT_WORDS = frozenset(
+    """
+    the and for with from into onto that this these those when where while what which who how why not but are was
+    were is it its in on of to an be by or as at if so do does my our your we you me all any some can should would
+    must have has had there then than also only after before please
+    fix add make change changed changes bug new use using want need work working
+    app apps src source sources lib libs package packages component components screen screens page pages view views
+    feature features service services module modules util utils helper helpers hook hooks common shared main index
+    context invariant invariants md mdx ts tsx js jsx mjs cjs json py swift kt java go rs dart
+    ve veya ile icin bir bu su o da de mi mu ne nasil neden cok daha gibi sonra once olan olarak var yok lutfen
+    ekle duzelt degistir yap hata sorun yeni uygulama uygulamada ekran ekrani sayfa
+    """.split()
+)
+INTENT_FEATURE_LIMIT = 3
+
+
 def _normalized_intent_terms(value: str) -> set[str]:
     """Return lightweight lexical variants without language-model dependencies."""
-    raw_terms = {
-        token.lower()
-        for token in re.findall(r"[a-zA-Z0-9]+", value)
-        if len(token) >= 2
-    }
+    # `Ödeme` and `ödeme` find a feature or folder called `odeme`.
+    folded = unicodedata.normalize("NFKD", value.replace("ı", "i").replace("İ", "i").lower())
+    folded = "".join(char for char in folded if not unicodedata.combining(char))
+    raw_terms = {token for token in re.findall(r"[^\W_]+", folded) if len(token) >= 2}
     normalized = set(raw_terms)
     for term in raw_terms:
         if len(term) > 4 and term.endswith("ies"):
@@ -2774,7 +2883,18 @@ def route_task_intent(
     validation_level: str = "quick",
 ) -> dict[str, Any]:
     project = project.expanduser().resolve()
-    tokens = _normalized_intent_terms(intent_text)
+    said = _normalized_intent_terms(intent_text)
+
+    # A word that every feature has in its id, triggers or notes (`app/` when the
+    # code lives there) tells none of them apart.
+    words_of = {
+        f["id"]: _normalized_intent_terms(
+            " ".join([f["id"], *f.get("triggers", []), *f.get("references", []), *f.get("invariants", [])])
+        )
+        for f in profile.get("features", [])
+    }
+    everywhere = set.intersection(*words_of.values()) if len(words_of) > 1 else set()
+    tokens = said - GENERIC_INTENT_WORDS - everywhere
 
     features_by_id = {f["id"]: f for f in profile.get("features", [])}
     scored_features: list[tuple[int, dict[str, Any], list[str]]] = []
@@ -2786,7 +2906,9 @@ def route_task_intent(
 
         # Check feature ID keywords
         feat_id_tokens = _normalized_intent_terms(feat_id)
-        direct_matches = tokens & feat_id_tokens
+        # A feature called just `screens` can only be meant by that word.
+        named = said if feat_id_tokens <= GENERIC_INTENT_WORDS else tokens
+        direct_matches = named & feat_id_tokens
         if direct_matches:
             score += len(direct_matches) * 5
             matched_terms.update(direct_matches)
@@ -2811,6 +2933,9 @@ def route_task_intent(
             scored_features.append((score, feature, sorted(matched_terms)))
 
     scored_features.sort(key=lambda x: (-x[0], x[1]["id"]))
+    # Only what fits best: a list with half of the features on it selects nothing.
+    best = scored_features[0][0] if scored_features else 0
+    scored_features = [item for item in scored_features if item[0] * 2 >= best][:INTENT_FEATURE_LIMIT]
 
     selected_by_id: dict[str, dict[str, Any]] = {}
     references: set[str] = set(profile.get("global_invariants", []))
@@ -2869,7 +2994,7 @@ def route_task_intent(
                     candidate_files.add(p)
             elif node.get("kind") == "symbol" and node.get("name"):
                 sname = node["name"].lower()
-                if any(t in sname for t in tokens):
+                if any(t in sname for t in tokens if len(t) > 3):
                     if node.get("path"):
                         candidate_files.add(node["path"])
 
@@ -2919,14 +3044,20 @@ def route_task_intent(
                 )
                 seen_plan_cmds.add(cmd)
 
+    read, outside = split_by_location(project, references)
     return {
         "status": "ok",
         "app_id": profile["app_id"],
         "intent": intent_text,
+        **({} if selected_by_id else {"note": (
+            "No feature matches this description. Words are compared with feature ids, triggers and note names, "
+            f"without translation; pick the feature from `triggers` in {PROFILE_RELATIVE_PATH.as_posix()} instead."
+        )}),
         "matched_features": list(selected_by_id.values()),
         "candidate_files_count": len(candidate_files),
         "candidate_files": sorted(candidate_files)[:REPORT_PATH_LIMIT],
-        "read": sorted(references),
+        "read": read,
+        **({"read_outside_project": outside} if outside else {}),
         "feature_validation": sorted(validation),
         "validation_plan": validation_plan,
     }
@@ -3334,7 +3465,8 @@ def codex_instruction_block() -> str:
         "   - `allow`: no issue. If `untouched_features` is not empty, those features use the code you changed:\n"
         "     check them before you answer.\n"
         "   - `retry`: an error-level issue; fix it and run `finish` again.\n"
-        "   - `report` with `user_action_required`: tell the user the findings and ask before changing anything.\n\n"
+        "   - `report` with `user_action_required`: tell the user the findings and ask before changing anything.\n"
+        "   - `error`: nothing could be checked; tell the user why.\n\n"
         "If the command is missing, tell the user and continue without it.\n"
         f"{AGENTS_END}"
     )
@@ -4018,6 +4150,7 @@ def compact_report(
     depth: int = 3,
     validation_level: str = "quick",
     carryover: dict[str, Any] | None = None,
+    freshness: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     features_by_id = {f["id"]: f for f in profile.get("features", [])}
     selected_by_id: dict[str, dict[str, Any]] = {}
@@ -4044,10 +4177,9 @@ def compact_report(
     impacted_file_paths: list[str] = []
     impacted_symbol_names: list[str] = []
 
-    freshness = None
     if map_data is not None:
         actual_map_status = "loaded"
-        freshness = check_map_freshness(project, map_data)
+        freshness = freshness or check_map_freshness(project, map_data)
         if not freshness["is_fresh"]:
             actual_map_status = "stale"
         graph = _with_carryover(map_data, carryover)
@@ -4196,6 +4328,7 @@ def compact_report(
                 )
                 seen_plan_cmds.add(cmd)
 
+    read, outside = split_by_location(project, references)
     report: dict[str, Any] = {
         "status": "ok",
         "project": str(project),
@@ -4206,7 +4339,8 @@ def compact_report(
         "changed_files_truncated": len(files) > REPORT_PATH_LIMIT,
         "selected_features": selected_features,
         "also_affected_features": also_affected,
-        "read": sorted(references),
+        "read": read,
+        **({"read_outside_project": outside} if outside else {}),
         "feature_validation": sorted(validation),
         "quick_commands": quick_cmds,
         "validation_level": validation_level,
@@ -4237,119 +4371,65 @@ def compact_report(
 
 
 def capture_baseline(project: Path) -> dict[str, Any]:
-    commit = None
-    try:
-        commit_lines = git_output(project, ["rev-parse", "HEAD"])
-        if commit_lines:
-            commit = commit_lines[0]
-    except Exception:
-        pass
-
+    project = project.expanduser().resolve()
+    commit: str | None = None
     dirty_tracked: list[str] = []
-    try:
-        dirty_tracked = sorted(
-            p
-            for p in set(_git_changed_paths(project, "HEAD"))
-            if _is_task_relevant_path(p)
-        )
-    except Exception:
-        pass
-
-    dirty_hashes: dict[str, str | None] = {}
-    for path_str in dirty_tracked:
-        full_path = project / path_str
-        dirty_hashes[path_str] = _sha256_file(full_path)
-
     untracked: list[str] = []
+    git_error: str | None = None
     try:
+        commit = _head_commit(project)
+        dirty_tracked = sorted(p for p in set(_git_dirty_paths(project, commit)) if _is_task_relevant_path(p))
         untracked = sorted(
             p
-            for p in set(git_output(project, ["ls-files", "--others", "--exclude-standard"]))
+            for p in set(_git_lines(project, ["ls-files", "--others", "--exclude-standard"]))
             if _is_task_relevant_path(p)
         )
-    except Exception:
-        pass
+    except GitError as error:
+        git_error = str(error)
 
     return {
         "commit": commit,
         "dirty_tracked": dirty_tracked,
-        "dirty_hashes": dirty_hashes,
+        "dirty_hashes": {path: _untracked_identity(project, path) for path in dirty_tracked},
         "untracked": untracked,
         "untracked_hashes": _untracked_identities(project, untracked),
         "context_files": _curated_context_snapshot(project),
         "captured_at": datetime.now(timezone.utc).isoformat(),
+        **({"git_error": git_error} if git_error else {}),
     }
 
 
 def compute_task_delta(project: Path, baseline: dict[str, Any]) -> list[str]:
-    try:
-        current_dirty = {
-            p
-            for p in _git_changed_paths(project, "HEAD")
-            if _is_task_relevant_path(p)
-        }
-    except Exception:
-        current_dirty = set()
-    try:
-        current_untracked = {
-            p
-            for p in git_output(project, ["ls-files", "--others", "--exclude-standard"])
-            if _is_task_relevant_path(p)
-        }
-    except Exception:
-        current_untracked = set()
-
-    base_dirty = set(baseline.get("dirty_tracked", []))
-    base_dirty_hashes = baseline.get("dirty_hashes", {})
-    base_untracked = set(baseline.get("untracked", []))
-
-    delta_files = set(current_untracked - base_untracked)
-    delta_files.update(current_dirty - base_dirty)
+    """Files changed since the baseline. Raises GitError when git cannot tell."""
+    project = project.expanduser().resolve()
+    if baseline.get("git_error"):
+        raise GitError(baseline["git_error"])
+    head = _head_commit(project)
+    dirty = set(_git_dirty_paths(project, head))
+    untracked = set(_git_lines(project, ["ls-files", "--others", "--exclude-standard"]))
+    delta = (dirty - set(baseline.get("dirty_tracked", []))) | (untracked - set(baseline.get("untracked", [])))
 
     # A task may commit its work before the completion hook runs. Dirty-worktree
     # inspection alone would then incorrectly report an empty task delta.
-    baseline_commit = baseline.get("commit")
-    try:
-        current_commit_lines = git_output(project, ["rev-parse", "HEAD"])
-        current_commit = current_commit_lines[0] if current_commit_lines else None
-    except Exception:
-        current_commit = None
+    before = baseline.get("commit")
+    if head and before and head != before:
+        delta.update(_git_changed_paths(project, f"{before}..{head}"))
+    elif head and not before:
+        # A repository whose first commit was created during the task.
+        delta.update(_git_lines(project, ["ls-tree", "-r", "--name-only", head]))
+    delta = {path for path in delta if _is_task_relevant_path(path)}
 
-    if current_commit and baseline_commit and current_commit != baseline_commit:
-        try:
-            delta_files.update(
-                p
-                for p in _git_changed_paths(project, f"{baseline_commit}..{current_commit}")
-                if _is_task_relevant_path(p)
-            )
-        except Exception:
-            pass
-    elif current_commit and not baseline_commit:
-        # Handle a repository whose first commit was created during the task.
-        try:
-            delta_files.update(
-                p
-                for p in git_output(project, ["ls-tree", "-r", "--name-only", current_commit])
-                if _is_task_relevant_path(p)
-            )
-        except Exception:
-            pass
-
-    for path_str in current_dirty & base_dirty:
-        current_hash = _sha256_file(project / path_str)
-        if current_hash != base_dirty_hashes.get(path_str):
-            delta_files.add(path_str)
-
-    # Untracked files have no version in git to compare with, so the baseline
-    # keeps their identity. It also tells whether a file that was only staged or
-    # committed during the task really changed. Older run records have no hashes.
-    for path_str, recorded in (baseline.get("untracked_hashes") or {}).items():
-        if _untracked_identity(project, path_str, recorded) == recorded:
-            delta_files.discard(path_str)
+    # Files that already differed at the start are compared by content: git cannot
+    # tell what this task did to them, nor whether one that was only staged or
+    # committed meanwhile changed at all. Older run records lack `untracked_hashes`.
+    recorded = {**(baseline.get("dirty_hashes") or {}), **(baseline.get("untracked_hashes") or {})}
+    for path, identity in recorded.items():
+        if _untracked_identity(project, path, identity) == identity:
+            delta.discard(path)
         else:
-            delta_files.add(path_str)
+            delta.add(path)
 
-    return sorted(delta_files)
+    return sorted(delta)
 
 
 def begin_run(
@@ -4395,7 +4475,84 @@ def begin_run(
             "dirty_tracked_count": len(baseline.get("dirty_tracked", [])),
             "untracked_count": len(baseline.get("untracked", [])),
         },
+        **({"warning": f"Changes made in this task cannot be checked: {baseline['git_error']}"}
+           if "git_error" in baseline else {}),
     }
+
+
+def _seconds_since(timestamp: Any) -> float:
+    try:
+        return time.time() - datetime.fromisoformat(timestamp).timestamp()
+    except (TypeError, ValueError):
+        return float("inf")
+
+
+def resume_run(
+    project: Path, run_id: Any, *, session_id: str | None = None, turn_id: str | None = None
+) -> dict[str, Any] | None:
+    """Go on with the run an interrupted turn of this session left open.
+
+    A new baseline would take what that turn changed for granted, and nobody
+    would ever check it. None when there is no such run, or only an old one.
+    """
+    try:
+        record = load_run(project, run_id)
+    except LifecycleError:
+        return None
+    if (
+        record.get("status") not in ("ACTIVE", "CLEAN") or record.get("session_id") != session_id
+        or not isinstance(record.get("baseline"), dict) or record["baseline"].get("git_error")
+        or _seconds_since(record.get("updated_at")) > OPEN_RUN_SECONDS
+    ):
+        return None
+    record.update(status="ACTIVE", turn_id=turn_id, retry_count=0)
+    save_run(project, record)
+    return {"status": "ok", "run_id": run_id, "run_status": "ACTIVE", "resumed": True,
+            "created_at": record.get("created_at")}
+
+
+def other_sessions_at_work(project: Path, record: dict[str, Any]) -> bool:
+    """Whether another session had a run in this folder while this one was open.
+
+    Git shows what changed in a folder, not who changed it.
+    """
+    age = _seconds_since(record.get("created_at"))
+    for path in (project / RUNS_RELATIVE_PATH).glob("run-*.json"):
+        try:
+            idle = time.time() - path.stat().st_mtime
+            if path.stem == record["run_id"] or idle > max(age, OPEN_RUN_SECONDS):
+                continue
+            other = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(other, dict) or (
+            other.get("session_id") and other.get("session_id") == record.get("session_id")
+        ):
+            continue
+        # Written during this run, or started by a hook before it and not finished since.
+        if idle <= age or (other.get("status") == "ACTIVE" and other.get("session_id")):
+            return True
+    return False
+
+
+def onboarded_folder(project: Path, run_id: str | None = None) -> Path:
+    """The application a lifecycle command is about, when started in a folder inside it.
+
+    With `run_id`, the folder that holds the record of that run.
+    """
+    for folder in (project, *project.parents):
+        if run_id is None:
+            found = (folder / PROFILE_RELATIVE_PATH).is_file()
+        else:
+            found = bool(RUN_ID_PATTERN.match(run_id)) and (folder / RUNS_RELATIVE_PATH / f"{run_id}.json").is_file()
+        if found:
+            return folder
+    if run_id is not None:
+        return project  # `load_run` explains what is missing
+    raise LifecycleError(
+        f"no {PROFILE_RELATIVE_PATH.as_posix()} in {project} or a folder above it. Start in the application's "
+        f"folder, or onboard it first: {CLI_COMMAND} bootstrap --project <application folder>"
+    )
 
 
 def prune_run_records(
@@ -4436,7 +4593,7 @@ def prune_run_records(
 
 
 def load_run(project: Path, run_id: str) -> dict[str, Any]:
-    if not isinstance(run_id, str) or not re.match(r"^run-[a-zA-Z0-9_-]+$", run_id):
+    if not isinstance(run_id, str) or not RUN_ID_PATTERN.match(run_id):
         raise LifecycleError(f"invalid run_id: {run_id}")
     run_file = project / RUNS_RELATIVE_PATH / f"{run_id}.json"
     if not run_file.is_file():
@@ -4495,31 +4652,35 @@ def refresh_map_if_stale(project: Path, map_path: Path = MAP_RELATIVE_PATH) -> d
 
 def _refresh_map(
     project: Path, map_path: Path
-) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
-    """Refresh the map and return (outcome, map before, map after)."""
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Refresh the map and return (outcome, map before, map after, freshness after).
+
+    Knowing the freshness means hashing every file of the project, so it is
+    handed on instead of being asked again by each later step.
+    """
     project = project.expanduser().resolve()
     target = map_path if map_path.is_absolute() else project / map_path
     if not target.is_file():
-        return {"status": "absent"}, None, None
+        return {"status": "absent"}, None, None, None
     refresh = _map_auto_refresh_enabled(project)
     existing: dict[str, Any] | None = None
     try:
         existing = load_application_map(project, map_path)
         if not refresh:
-            return {"status": "disabled"}, existing, existing
+            return {"status": "disabled"}, existing, existing, None
         freshness = check_map_freshness(project, existing)
         if freshness["is_fresh"]:
-            return {"status": "fresh"}, existing, existing
+            return {"status": "fresh"}, existing, existing, freshness
         started = time.monotonic()
-        refreshed = refresh_application_map(project, existing)
+        refreshed = refresh_application_map(project, existing, freshness=freshness)
         write_application_map(project, refreshed, map_path)
         return {
             "status": "refreshed",
             "reasons": freshness["stale_reasons"],
             "seconds": round(time.monotonic() - started, 3),
-        }, existing, refreshed
+        }, existing, refreshed, {"status": "fresh", "is_fresh": True, "stale_reasons": []}
     except (MapError, OSError, ValueError) as exc:
-        return ({"status": "error", "error": str(exc)} if refresh else {"status": "disabled"}), existing, existing
+        return ({"status": "error", "error": str(exc)} if refresh else {"status": "disabled"}), existing, existing, None
 
 
 ISSUE_LIST_LIMIT = 5
@@ -4550,7 +4711,7 @@ def turn_note(
         lines.append("Context Guardian: features you did not edit use the code you changed.")
         for item in features:
             uses = "; ".join(f"{use['file']} uses {use['changed']}" for use in item.get("used_by", [])[:2])
-            read = ", ".join(notes.get(item["id"], [])[:2])
+            read = ", ".join(split_by_location(project, set(notes.get(item["id"], [])))[0][:2])
             lines.append(f"- {item['id']}" + (f": {uses}" if uses else "") + (f" (note: {read})" if read else ""))
         if others:
             lines.append(f"Further away: {', '.join(others[:10])}{_more(len(others), 10)}.")
@@ -4575,6 +4736,7 @@ def evaluate_issues(
     map_data: dict[str, Any] | None = None,
     carryover: dict[str, Any] | None = None,
     context_changes: list[dict[str, str]] | None = None,
+    freshness: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
     """Judge a set of changed files. The single source of truth for findings.
 
@@ -4583,7 +4745,7 @@ def evaluate_issues(
     it writes nothing and keeps no run state, which is what makes it safe to
     call on a timer from outside any conversation.
 
-    `map_data` saves loading a map the caller already has. `carryover` is what
+    `map_data` and its `freshness` save work the caller has already done. `carryover` is what
     this change removed from the map (see `previous_map_slice`) and
     `context_changes` the profile, rules and notes it edited.
     """
@@ -4606,6 +4768,8 @@ def evaluate_issues(
         except MapError:
             pass
 
+    if map_data is not None and freshness is None:
+        freshness = check_map_freshness(project, map_data)
     report = None
     if profile:
         report = compact_report(
@@ -4616,6 +4780,7 @@ def evaluate_issues(
             depth=3,
             validation_level=validation_level,
             carryover=carryover,
+            freshness=freshness,
         )
 
     issues: list[dict[str, Any]] = []
@@ -4627,7 +4792,6 @@ def evaluate_issues(
         # edit end in a question to the user. It is recorded as lower routing
         # confidence instead; `finish` refreshes the map before evaluating, and
         # only a refresh that fails becomes an issue.
-        freshness = check_map_freshness(project, map_data)
         if not freshness["is_fresh"]:
             coverage_gaps.append(
                 {
@@ -4722,7 +4886,7 @@ def evaluate_issues(
             }
         )
 
-    twin_analysis = analyze_twin_synchronization(project, delta_files, profile)
+    twin_analysis = report["twin_analysis"] if report else analyze_twin_synchronization(project, delta_files, profile)
     for unsync in twin_analysis.get("unsynchronized_twins", []):
         issues.append(
             {
@@ -4745,6 +4909,12 @@ def evaluate_issues(
     return issues, coverage_gaps, report
 
 
+SHARED_FOLDER_NOTE = (
+    "Another session was working in this folder at the same time: a change you did not make is probably from it, "
+    "so say that instead of asking about it."
+)
+
+
 def finish_run(
     project: Path,
     run_id: str,
@@ -4754,12 +4924,16 @@ def finish_run(
     validation_level: str = "quick",
 ) -> dict[str, Any]:
     record = load_run(project, run_id)
-    delta_files = compute_task_delta(project, record["baseline"])
+    unverified: str | None = None
+    try:
+        delta_files = compute_task_delta(project, record["baseline"])
+    except GitError as error:
+        delta_files, unverified = [], str(error)
     context_changes = changed_context_files(project, record["baseline"])
     map_refresh: dict[str, Any] = {"status": "skipped"}
-    before = after = None
+    before = after = freshness = None
     if delta_files:
-        map_refresh, before, after = _refresh_map(project, map_path)
+        map_refresh, before, after, freshness = _refresh_map(project, map_path)
 
     # The refresh above forgets deleted files and who used them. An earlier
     # `finish` of the same run may already have refreshed the map, so what it
@@ -4782,8 +4956,10 @@ def finish_run(
 
     issues, coverage_gaps, report = evaluate_issues(
         project, delta_files, map_path=map_path, validation_level=validation_level,
-        map_data=after, carryover=carryover, context_changes=context_changes,
+        map_data=after, carryover=carryover, context_changes=context_changes, freshness=freshness,
     )
+    if unverified:
+        coverage_gaps.append({"code": "changes-unknown", "reason": unverified})
     selected = report["selected_features"] if report else []
     untouched = [item["id"] for item in untouched_features(selected)]
     also_affected = report["also_affected_features"] if report else []
@@ -4807,7 +4983,12 @@ def finish_run(
     warnings = [issue for issue in issues if issue.get("severity") != "error"]
     current_retries = record.get("retry_count", 0)
 
-    if not issues:
+    if not issues and unverified:
+        # "Nothing changed" and "cannot tell what changed" are different answers.
+        decision = "error"
+        record["status"] = "UNVERIFIED"
+        summary = f"This task was not checked, because git could not tell what changed: {unverified}"
+    elif not issues:
         decision = "allow"
         record["status"] = "CLEAN"
         summary = "Context Guardian found no actionable issue."
@@ -4836,6 +5017,12 @@ def finish_run(
             "Describe them and ask before changing anything."
         )
 
+    if issues and unverified:
+        summary += f" Code changes were not checked, because git could not tell what changed: {unverified}"
+    shared = bool((issues or untouched) and other_sessions_at_work(project, record))
+    if issues and shared:
+        summary += " " + SHARED_FOLDER_NOTE
+
     # Kept after a report as well: the map no longer shows the problem, and asking
     # again must not turn an import that is still broken into a clean result.
     if any(carryover.values()):
@@ -4859,10 +5046,14 @@ def finish_run(
             "Describe these findings to the user in plain language and ask whether "
             "to fix them. Do not change anything on your own."
             if warnings and not errors
+            else "Tell the user in one sentence that this task was not checked, and why."
+            if decision == "error"
             else "Check the features in untouched_features against this change before you answer."
             if untouched and not issues
             else ""
         ),
+        **({"unverified": unverified} if unverified else {}),
+        **({"other_sessions": True} if shared else {}),
         "error_count": len(errors),
         "warning_count": len(warnings),
         "changed_count": len(delta_files),
@@ -4916,7 +5107,6 @@ def abort_run(project: Path, run_id: str, *, reason: str | None = None) -> dict[
 # A quiet project costs one file-existence check per turn.
 # ---------------------------------------------------------------------------
 
-FINDINGS_RELATIVE_PATH = Path(".app-context/findings.json")
 WATCHER_RELATIVE_PATH = Path(".app-context/watcher.json")
 DEFAULT_WATCH_INTERVAL = 20.0
 MIN_WATCH_INTERVAL = 5.0
@@ -4938,8 +5128,18 @@ def finding_fingerprint(issue: dict[str, Any]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
+def findings_path(project: Path) -> Path:
+    """The queue of one project, in the user's configuration next to the approvals.
+
+    What is in it is read to the agent as coming from Context Guardian. In the
+    project folder, a downloaded repository could bring a queue of its own.
+    """
+    key = hashlib.sha256(_trust_key(project).encode("utf-8", errors="surrogateescape")).hexdigest()[:16]
+    return trust_store_path().parent / "findings" / f"{key}.json"
+
+
 def load_findings(project: Path) -> dict[str, Any]:
-    path = project / FINDINGS_RELATIVE_PATH
+    path = findings_path(project)
     if not path.is_file():
         return {"schema_version": 1, "findings": []}
     try:
@@ -4951,9 +5151,19 @@ def load_findings(project: Path) -> dict[str, Any]:
     return data
 
 
-def queue_findings(project: Path, issues: list[dict[str, Any]]) -> dict[str, Any]:
-    """Add anything genuinely new to the queue. Returns what was added."""
+def queue_findings(
+    project: Path, issues: list[dict[str, Any]], *, complete: bool = False
+) -> dict[str, Any]:
+    """Add anything genuinely new to the queue. Returns what was added.
+
+    `complete` says that `issues` is everything wrong right now. What is no
+    longer among it has been solved and is forgotten, so that it is news again
+    if it comes back.
+    """
     store = load_findings(project)
+    if complete:
+        current = {finding_fingerprint(issue) for issue in issues}
+        store["findings"] = [entry for entry in store["findings"] if entry["fingerprint"] in current]
     known = {entry["fingerprint"]: entry for entry in store["findings"]}
     added: list[dict[str, Any]] = []
     now = datetime.now(timezone.utc).isoformat()
@@ -4976,7 +5186,8 @@ def queue_findings(project: Path, issues: list[dict[str, Any]]) -> dict[str, Any
 
     store["findings"] = store["findings"][-FINDINGS_HISTORY_LIMIT:]
     store["updated_at"] = now
-    _write_json_atomic(project_write_path(project, FINDINGS_RELATIVE_PATH), store)
+    store["project"] = _trust_key(project)
+    _write_json_atomic(findings_path(project), store)
     return {"added": added, "queued": [e for e in store["findings"] if not e["delivered"]]}
 
 
@@ -4992,7 +5203,7 @@ def drain_findings(project: Path, *, mark: bool = True) -> dict[str, Any]:
         for entry in pending:
             entry["delivered"] = True
         store["updated_at"] = datetime.now(timezone.utc).isoformat()
-        _write_json_atomic(project_write_path(project, FINDINGS_RELATIVE_PATH), store)
+        _write_json_atomic(findings_path(project), store)
     return {
         "status": "ok",
         "count": len(pending),
@@ -5038,7 +5249,7 @@ def scan_once(
         project, delta_files, map_path=map_path, validation_level=validation_level,
         context_changes=uncommitted_context_files(project),
     )
-    queued = queue_findings(project, issues)
+    queued = queue_findings(project, issues, complete=True)
     return {
         "status": "ok",
         "changed_count": len(delta_files),
@@ -5459,17 +5670,19 @@ def main(argv: list[str] | None = None) -> int:
                 "schema_version": SUPPORTED_SCHEMA_VERSION,
             }
         elif args.command == "begin":
+            project = onboarded_folder(project)
             result = begin_run(
                 project,
                 runtime=args.runtime,
                 session_id=args.session_id,
                 turn_id=args.turn_id,
             )
+            result["project"] = str(project)
         elif args.command == "status":
-            result = get_run_status(project, args.run_id)
+            result = get_run_status(onboarded_folder(project, args.run_id), args.run_id)
         elif args.command == "finish":
             result = finish_run(
-                project,
+                onboarded_folder(project, args.run_id),
                 args.run_id,
                 max_retries=args.max_retries,
                 map_path=args.map_path,
@@ -5507,7 +5720,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 result = set_command_trust(project, args.untrust_command, False)
         elif args.command == "abort":
-            result = abort_run(project, args.run_id, reason=args.reason)
+            result = abort_run(onboarded_folder(project, args.run_id), args.run_id, reason=args.reason)
         elif args.command == "inspect-safety":
             if getattr(args, "target_command", None):
                 profile = None
