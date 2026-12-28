@@ -22,7 +22,7 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterator, NamedTuple
+from typing import Any, Iterable, Iterator, NamedTuple
 
 
 PROFILE_RELATIVE_PATH = Path(".app-context/profile.json")
@@ -581,15 +581,36 @@ def _sha256_file(path: Path) -> str | None:
     return _hash_file(path)
 
 
+def _is_binary(beginning: bytes) -> bool:
+    return b"\0" in beginning[:8000]  # the way git decides it
+
+
+def _content_hash(chunks: Iterable[bytes]) -> str:
+    """Identifies content, not line endings: git may write the same text with either.
+
+    With `core.autocrlf`, common on Windows, a checkout turns LF into CRLF.
+    """
+    hasher = hashlib.sha256()
+    binary: bool | None = None
+    held = b""  # a CR at the end of a chunk, whose LF may come with the next one
+    for chunk in chunks:
+        if binary is None:
+            binary = _is_binary(chunk)
+        if not binary:
+            chunk = held + chunk
+            held = b"\r" if chunk.endswith(b"\r") else b""
+            chunk = chunk[:len(chunk) - len(held)].replace(b"\r\n", b"\n")
+        hasher.update(chunk)
+    hasher.update(held)
+    return hasher.hexdigest()
+
+
 def _hash_file(path: Path) -> str | None:
     if not path.is_file():
         return None
-    hasher = hashlib.sha256()
     try:
         with path.open("rb") as f:
-            while chunk := f.read(65536):
-                hasher.update(chunk)
-        return hasher.hexdigest()
+            return _content_hash(iter(lambda: f.read(65536), b""))
     except OSError:
         return None
 
@@ -1542,7 +1563,7 @@ def build_application_map(project: Path) -> dict[str, Any]:
         except OSError as exc:
             gaps.append({"code": "unreadable-file", "path": relative, "message": str(exc)})
             continue
-        digest = hashlib.sha256(raw).hexdigest()
+        digest = _content_hash([raw])
         content_hash.update(relative.encode("utf-8", errors="surrogateescape"))
         content_hash.update(b"\0")
         content_hash.update(digest.encode("ascii"))
@@ -3731,10 +3752,14 @@ def _is_same_as_before(data: bytes, path: str, committed: dict[str, str], baseli
     """Whether `data` is what `path` held when the change began."""
     recorded = {**(baseline.get("untracked_hashes") or {}), **(baseline.get("dirty_hashes") or {})}
     if path in recorded:
-        return recorded[path] == hashlib.sha256(data).hexdigest()
+        return recorded[path] == _content_hash([data])
     object_id = committed.get(path, "")
     algorithm = hashlib.sha256 if len(object_id) == 64 else hashlib.sha1
-    return object_id == algorithm(b"blob %d\0" % len(data) + data).hexdigest()
+    versions = [data]
+    if not _is_binary(data):  # the commit can hold other line endings than the files on disk
+        unix = data.replace(b"\r\n", b"\n")
+        versions += [unix, unix.replace(b"\n", b"\r\n")]
+    return object_id in {algorithm(b"blob %d\0" % len(version) + version).hexdigest() for version in versions}
 
 
 def compare_twin_project(
@@ -3772,7 +3797,7 @@ def compare_twin_project(
             continue
         if (
             _is_same_as_before(data, path, committed, baseline)
-            and _sha256_file(project / path) != hashlib.sha256(data).hexdigest()
+            and _sha256_file(project / path) != _content_hash([data])
         ):
             only_here.append(path)
     return {"path": name, "status": "compared", "changed_only_here": only_here}

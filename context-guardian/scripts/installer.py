@@ -475,7 +475,7 @@ def _project_checks(project: Path) -> list[dict[str, str]]:
     else:
         if around is None:
             checks.append(_check("info", "AGENTS.md instructions", "not installed in this project"))
-        elif context_guard.codex_instruction_block() not in text:
+        elif context_guard.codex_instruction_block() not in text.replace("\r\n", "\n"):
             checks.append(_check("warn", "AGENTS.md instructions", "written by another version",
                                  f"{context_guard.CLI_COMMAND} upgrade --project ."))
         else:

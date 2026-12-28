@@ -226,6 +226,8 @@ known to write, delete, deploy or push, but not the programs it starts; `safe` m
 - Shells differ in comments, globs and splitting. Text they read differently needs approval; the
   classifier does not guess which shell runs it. Variables are on a list of harmless ones.
 - The files are compared with the map once per `finish`; the result is handed on.
+- Line endings are not content. Git on Windows checks the same text out with CRLF, so hashes, the
+  twin comparison and `doctor` ignore the difference. Binary files are compared byte by byte.
 
 ### 2026-12-28: See more of the code, and keep the map local
 

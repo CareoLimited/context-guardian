@@ -14,8 +14,8 @@ changed code -> files and symbols that use it -> features, rules and checks
 
 ## What the Map Holds
 
-- **Files:** path, language, size, content hash, and a role guessed from the path
-  (`source`, `test`, `tooling`, `asset`, `configuration`, `other`).
+- **Files:** path, language, size, content hash (line endings do not count), and a role
+  guessed from the path (`source`, `test`, `tooling`, `asset`, `configuration`, `other`).
 - **Symbols:** functions, classes, types and similar declarations with their line. Python
   is read with its own parser, other languages with patterns. Tests, tooling, assets and
   files over 2 MB are listed as files but not read for symbols.

@@ -153,8 +153,9 @@ share the working tree: a run sees every change made since its start, whoever ma
 `begin` records what is needed to tell the task's changes from earlier work:
 
 - the current commit, when one exists;
-- changed tracked files, staged or not, and untracked files, with their content hashes
-  (untracked files over 5 MB, or past 100 MB in total, are compared by size and time);
+- changed tracked files, staged or not, and untracked files, with their content hashes;
+  line endings do not count (untracked files over 5 MB, or past 100 MB in total, are
+  compared by size and time);
 - content hashes of the profile, the rules and the feature notes, whether or not git
   tracks them;
 - runtime, session and turn identifiers when supplied, a timestamp and the retry count.

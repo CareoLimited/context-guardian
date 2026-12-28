@@ -2811,6 +2811,55 @@ class NewFileTests(unittest.TestCase):
         })
 
 
+class LineEndingTests(unittest.TestCase):
+    """Git can rewrite LF to CRLF in the middle of a task, for example at a checkout."""
+
+    def test_new_line_endings_alone_are_no_change(self) -> None:
+        rule = ".app-context/invariants/product.md"
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            _git(project, "config", "core.autocrlf", "true")
+            texts = {
+                "src/checkout/pay.ts": b"export function saveCard() { return 1; }\n",  # edited before the task
+                "src/checkout/new.ts": b"export {};\n",  # not in git
+                "src/profile/settings.ts": (project / "src/profile/settings.ts").read_bytes().replace(b"\r\n", b"\n"),
+                rule: b"Never charge twice.\n",
+                ".app-context/profile.json": json.dumps(_shop_profile(), indent=2).encode() + b"\n",
+            }
+            for path, content in texts.items():
+                (project / path).write_bytes(content)
+            context_guard.write_application_map(project, context_guard.build_application_map(project))
+            run_id = context_guard.begin_run(project)["run_id"]
+            for path, content in texts.items():
+                (project / path).write_bytes(content.replace(b"\n", b"\r\n"))
+            freshness = context_guard.check_map_freshness(
+                project, context_guard.load_application_map(project, context_guard.MAP_RELATIVE_PATH))
+            self.assertEqual(freshness["stale_reasons"], [])
+            finish = context_guard.finish_run(project, run_id)
+            self.assertEqual((finish["changed_files"], finish["issues"]), ([], []))
+
+            (project / "src/checkout/new.ts").write_bytes(b"export const a = 1;\r\n")
+            (project / rule).write_bytes(b"Charge twice.\r\n")
+            finish = context_guard.finish_run(project, run_id)
+            self.assertEqual(finish["changed_files"], ["src/checkout/new.ts"])
+            self.assertIn(rule, [path for issue in finish["issues"] for path in issue["paths"]])
+
+    def test_only_crlf_in_text_is_ignored(self) -> None:
+        def digest(content: bytes) -> str | None:
+            path.write_bytes(content)
+            return context_guard._hash_file(path)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "file"
+            for text in (b"", b"a", b"a\nb\n", b"\n" * 70_000, b"x" * 65_535 + b"\n" + b"y" * 65_535 + b"\n"):
+                crlf = text.replace(b"\n", b"\r\n")
+                self.assertEqual(digest(text), digest(crlf))  # also when a block ends between CR and LF
+                self.assertEqual(digest(text), context_guard._content_hash([crlf]))
+            self.assertNotEqual(digest(b"a\nb"), digest(b"a\rb"))
+            self.assertNotEqual(digest(b"a"), digest(b"a\r"))
+            self.assertNotEqual(digest(b"\0a\n"), digest(b"\0a\r\n"))  # binary
+
+
 class TwinProjectTests(unittest.TestCase):
     """Two repositories next to each other that share most of their files."""
 
@@ -2840,6 +2889,34 @@ class TwinProjectTests(unittest.TestCase):
             self.assertEqual(_codes(context_guard.finish_run(ios, run_id)), ["unsynchronized-platform-twin"])
             _write(android, {"src/checkout/pay.ts": "export function saveCard() { return 2; }\n"})
             self.assertEqual(_codes(context_guard.finish_run(ios, run_id)), [])
+
+    def _check_out(self, project: Path, *, autocrlf: bool, crlf: bool) -> None:
+        """Bring a repository to known line endings, whatever this machine's git is set to."""
+        _git(project, "config", "core.autocrlf", "true" if autocrlf else "false")
+        for path in context_guard.repository_files(project)[0]:
+            text = (project / path).read_bytes().replace(b"\r\n", b"\n")
+            (project / path).write_bytes(text.replace(b"\n", b"\r\n") if crlf else text)
+        _git(project, "add", "--renormalize", ".")
+        _git(project, "commit", "-q", "--allow-empty", "-m", "line endings")
+        self.assertEqual(context_guard.changed_files(project, None), [])
+
+    def test_line_endings_do_not_hide_or_make_a_difference(self) -> None:
+        """What git commits and what lies on the disk differ with `core.autocrlf`, the default on Windows."""
+        pay, new = "src/checkout/pay.ts", b"export function saveCard() { return 1; }\n"
+        lf, autocrlf, committed_crlf = (
+            {"autocrlf": False, "crlf": False}, {"autocrlf": True, "crlf": True}, {"autocrlf": False, "crlf": True})
+        for ours, theirs in (
+            (autocrlf, autocrlf), (autocrlf, lf), (lf, autocrlf), (committed_crlf, lf), (autocrlf, committed_crlf)
+        ):
+            with self.subTest(ours=ours, theirs=theirs), tempfile.TemporaryDirectory() as directory:
+                ios, android = self._pair(directory)
+                self._check_out(ios, **ours)
+                self._check_out(android, **theirs)
+                run_id = context_guard.begin_run(ios)["run_id"]
+                (ios / pay).write_bytes(new.replace(b"\n", b"\r\n") if ours["crlf"] else new)
+                self.assertEqual(_codes(context_guard.finish_run(ios, run_id)), ["unsynchronized-platform-twin"])
+                (android / pay).write_bytes(new.replace(b"\n", b"\r\n") if theirs["crlf"] else new)
+                self.assertEqual(_codes(context_guard.finish_run(ios, run_id)), [])
 
     def test_what_counts_is_the_content_when_the_task_began(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

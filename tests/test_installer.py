@@ -247,9 +247,27 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(merged.count(b"\n"), merged.count(b"\r\n"), name)
             again = context_guard.upgrade_project(project)["actions"]
             self.assertEqual({a["change"] for a in again if a["target"] in before}, {"unchanged"})
+            doctor = installer.run_doctor(project, context_guard.PACKAGE_ROOT, project)["checks"]
+            self.assertEqual([c["status"] for c in doctor if c["check"] == "AGENTS.md instructions"], ["ok"])
             installer.apply_project_removal(project, installer.plan_project_removal(project))
             for name, content in before.items():
                 self.assertEqual((project / name).read_bytes(), content, name)
+
+    def test_files_git_checked_out_with_crlf_are_up_to_date(self) -> None:
+        names = ("AGENTS.md", ".gitignore", ".claude/settings.json", ".gemini/settings.json")
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve()
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            context_guard.bootstrap_project(project)
+            for name in names:
+                text = (project / name).read_bytes().replace(b"\r\n", b"\n")
+                (project / name).write_bytes(text.replace(b"\n", b"\r\n"))
+            actions = {a["target"].replace("\\", "/"): a["change"] for a in context_guard.upgrade_project(project)["actions"]}
+            self.assertEqual({actions[name] for name in names}, {"unchanged"})
+            doctor = installer.run_doctor(project, context_guard.PACKAGE_ROOT, project)["checks"]
+            self.assertEqual([c["status"] for c in doctor if c["check"] == "AGENTS.md instructions"], ["ok"])
+            installer.apply_project_removal(project, installer.plan_project_removal(project))
+            self.assertEqual([name for name in names if (project / name).exists()], [])
 
     def test_doctor_reports_agents_and_project_state(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
