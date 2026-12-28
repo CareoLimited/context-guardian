@@ -14,7 +14,6 @@ import os
 from pathlib import Path
 import re
 import sys
-import tempfile
 from typing import Any
 
 # Import shared engine
@@ -33,21 +32,7 @@ def _safe_session_filename(session_id: str) -> str:
 
 
 def _write_json_atomic(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
-    )
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8") as temporary:
-            json.dump(value, temporary, ensure_ascii=False, separators=(",", ":"))
-            temporary.write("\n")
-        os.replace(temporary_name, path)
-    except BaseException:
-        try:
-            os.unlink(temporary_name)
-        except FileNotFoundError:
-            pass
-        raise
+    context_guard._write_json_atomic(path, value, compact=True)
 
 
 def save_session_run_mapping(project: Path, session_id: str, run_id: str, **extra: Any) -> None:

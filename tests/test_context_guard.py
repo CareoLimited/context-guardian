@@ -1313,6 +1313,18 @@ class IncrementalRefreshAndPythonASTTests(unittest.TestCase):
             cli_res = json.loads(proc.stdout)
             self.assertEqual(cli_res["status"], "ok")
 
+    def test_refreshed_map_is_the_same_as_a_built_one(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            existing = context_guard.load_application_map(project, context_guard.MAP_RELATIVE_PATH)
+            _write(project, {"src/checkout/card.ts": "export function charge() {}\n"})
+            refreshed = context_guard.refresh_application_map(project, existing)
+            built = context_guard.build_application_map(project)
+            self.assertEqual(refreshed["summary"].pop("refreshed_files_count"), 1)
+            for item in (refreshed, built):
+                item.pop("generated_at")
+            self.assertEqual(refreshed, built)
+
 
 class WatcherTests(unittest.TestCase):
     def _project(self, directory: str) -> Path:

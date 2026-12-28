@@ -1417,21 +1417,7 @@ def write_application_map(
     output: Path = MAP_RELATIVE_PATH,
 ) -> Path:
     destination = _inside_project(project, output)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    handle, temporary_name = tempfile.mkstemp(
-        prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
-    )
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8") as temporary:
-            # `json.dump` writes piece by piece, many times slower for a large map.
-            temporary.write(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n")
-        os.replace(temporary_name, destination)
-    except BaseException:
-        try:
-            os.unlink(temporary_name)
-        except FileNotFoundError:
-            pass
-        raise
+    _write_json_atomic(destination, data, compact=True)
     return destination
 
 
@@ -1562,188 +1548,9 @@ def refresh_application_map(
     if freshness["is_fresh"] and not target_changes:
         return existing_map
 
-    files, inventory_source = repository_files(project)
-    profile, gaps = _optional_profile(project)
-    nodes: list[dict[str, Any]] = []
-    edges: list[dict[str, Any]] = []
-    source_texts: dict[str, str] = {}
-    symbols_by_path: dict[str, list[dict[str, Any]]] = {}
-    content_hash = hashlib.sha256()
-
-    git_commit = None
-    try:
-        commit_lines = git_output(project, ["rev-parse", "HEAD"])
-        if commit_lines:
-            git_commit = commit_lines[0]
-    except Exception:
-        pass
-
-    for relative in files:
-        if not _safe_repository_path(project, relative):
-            continue
-        source_path = project / relative
-        if source_path.is_symlink():
-            try:
-                link_target = os.readlink(source_path)
-            except OSError as exc:
-                gaps.append(
-                    {"code": "unreadable-symlink", "path": relative, "message": str(exc)}
-                )
-                continue
-            nodes.append(
-                {
-                    "id": f"file:{relative}",
-                    "kind": "file",
-                    "path": relative,
-                    "role": "symlink",
-                    "language": None,
-                    "bytes": len(link_target.encode("utf-8", errors="surrogateescape")),
-                    "content_sha256": hashlib.sha256(
-                        link_target.encode("utf-8", errors="surrogateescape")
-                    ).hexdigest(),
-                    "confidence": "exact",
-                    "analyzer": "generic-inventory@1",
-                }
-            )
-            gaps.append({"code": "symlink-content-not-followed", "path": relative})
-            continue
-
-        try:
-            raw = source_path.read_bytes()
-        except OSError as exc:
-            gaps.append({"code": "unreadable-file", "path": relative, "message": str(exc)})
-            continue
-
-        digest = hashlib.sha256(raw).hexdigest()
-        content_hash.update(relative.encode("utf-8", errors="surrogateescape"))
-        content_hash.update(b"\0")
-        content_hash.update(digest.encode("ascii"))
-        language = LANGUAGE_BY_SUFFIX.get(source_path.suffix.lower())
-        role = infer_role(relative)
-
-        nodes.append(
-            {
-                "id": f"file:{relative}",
-                "kind": "file",
-                "path": relative,
-                "role": role,
-                "language": language,
-                "bytes": len(raw),
-                "content_sha256": digest,
-                "confidence": "exact",
-                "analyzer": "generic-inventory@1",
-            }
-        )
-
-        if role != "source" or language is None:
-            continue
-        if len(raw) > MAX_INDEXED_SOURCE_BYTES:
-            gaps.append(
-                {
-                    "code": "source-too-large",
-                    "path": relative,
-                    "bytes": len(raw),
-                }
-            )
-            continue
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            gaps.append({"code": "non-utf8-source", "path": relative})
-            continue
-
-        symbols = extract_symbols(text, language, relative)
-        source_texts[relative] = text
-        symbols_by_path[relative] = symbols
-        nodes.extend(symbols)
-        edges.extend(
-            {
-                "kind": "contains",
-                "from": f"file:{relative}",
-                "to": symbol["id"],
-                "path": relative,
-                "line": symbol["line"],
-                "confidence": "exact",
-                "analyzer": symbol.get("analyzer", "generic-inventory@1"),
-            }
-            for symbol in symbols
-        )
-        edges.extend(extract_imports(text, language, relative))
-
-    file_paths = {node["path"] for node in nodes if node.get("kind") == "file"}
-    edges, import_gaps = resolve_import_edges(edges, file_paths)
-    gaps.extend(import_gaps)
-    call_edges, call_gaps = build_call_edges(source_texts, symbols_by_path, edges)
-    edges.extend(call_edges)
-    gaps.extend(call_gaps)
-
-    if profile is not None:
-        for feature in profile["features"]:
-            feature_id = f"feature:{feature['id']}"
-            nodes.append(
-                {
-                    "id": feature_id,
-                    "kind": "feature",
-                    "name": feature["id"],
-                    "confidence": "curated",
-                    "analyzer": "profile-features@1",
-                }
-            )
-            for file_node in [n for n in nodes if n["kind"] == "file"]:
-                if any(
-                    path_matches(file_node["path"], pattern)
-                    for pattern in feature.get("triggers", [])
-                ):
-                    edges.append(
-                        {
-                            "kind": "feature-owns",
-                            "from": feature_id,
-                            "to": file_node["id"],
-                            "confidence": "curated",
-                            "analyzer": "profile-features@1",
-                        }
-                    )
-
-    sorted_nodes = sorted(nodes, key=lambda item: item["id"])
-    sorted_edges = sorted(
-        edges,
-        key=lambda item: (
-            item["kind"],
-            item["from"],
-            item["to"],
-            item.get("path", ""),
-            item.get("line", 0),
-        ),
-    )
-    sorted_gaps = sorted(
-        gaps,
-        key=lambda item: (
-            item["code"],
-            item.get("path", ""),
-            item.get("message", ""),
-        ),
-    )
-
-    return {
-        "schema_version": MAP_SCHEMA_VERSION,
-        "generator": "context-guardian@1",
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "git_commit": git_commit,
-        "project_content_sha256": content_hash.hexdigest(),
-        "inventory_source": inventory_source,
-        "summary": {
-            "node_count": len(sorted_nodes),
-            "edge_count": len(sorted_edges),
-            "file_count": len([n for n in sorted_nodes if n["kind"] == "file"]),
-            "symbol_count": len([n for n in sorted_nodes if n["kind"] == "symbol"]),
-            "feature_count": len([n for n in sorted_nodes if n["kind"] == "feature"]),
-            "coverage_gap_count": len(sorted_gaps),
-            "refreshed_files_count": len(target_changes),
-        },
-        "nodes": sorted_nodes,
-        "edges": sorted_edges,
-        "coverage_gaps": sorted_gaps,
-    }
+    refreshed = build_application_map(project)
+    refreshed["summary"]["refreshed_files_count"] = len(target_changes)
+    return refreshed
 
 
 def query_application_map(
@@ -3571,15 +3378,16 @@ def analyze_twin_synchronization(
     }
 
 
-def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+def _write_json_atomic(path: Path, data: dict[str, Any], *, compact: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
     )
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as temporary:
-            json.dump(data, temporary, ensure_ascii=False, indent=2)
-            temporary.write("\n")
+            layout: dict[str, Any] = {"separators": (",", ":")} if compact else {"indent": 2}
+            # `json.dump` writes piece by piece, many times slower for a large map.
+            temporary.write(json.dumps(data, ensure_ascii=False, **layout) + "\n")
         os.replace(temporary_name, path)
     except BaseException:
         try:
