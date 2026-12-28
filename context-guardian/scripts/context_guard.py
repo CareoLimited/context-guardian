@@ -206,6 +206,13 @@ JS_RESOLUTION_SUFFIXES = (
     ".cjs",
     ".json",
 )
+# React Native picks one of these files for `./Foo`, depending on the platform.
+PLATFORM_SUFFIXES = (".ios", ".android", ".native", ".web", ".macos", ".windows")
+# An import may name the file the compiler will write: `./pay.js` for `pay.ts`.
+COMPILED_SUFFIXES = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
+IMPORT_STATEMENT_LINES = 200
+TS_CONFIG_FILE = re.compile(r"^(ts|js)config(\.[\w-]+)?\.json$")
+BABEL_CONFIG_FILE = re.compile(r"^(\.babelrc(\.json|\.[cm]?js)?|babel\.config\.(json|[cm]?js|ts))$")
 
 
 class ProfileError(ValueError):
@@ -906,7 +913,8 @@ def extract_imports(text: str, language: str, path: str) -> list[dict[str, Any]]
 
     edges: list[dict[str, Any]] = []
     seen: set[tuple[str, int]] = set()
-    for line_number, line in enumerate(text.splitlines(), start=1):
+    lines = text.splitlines()
+    for line_number, line in enumerate(lines, start=1):
         for pattern in import_patterns:
             match = pattern.search(line)
             if not match:
@@ -916,7 +924,7 @@ def extract_imports(text: str, language: str, path: str) -> list[dict[str, Any]]
             if identity in seen:
                 continue
             seen.add(identity)
-            bindings = extract_import_bindings(line, language)
+            bindings = extract_import_bindings(_import_statement(lines, line_number - 1), language)
             edges.append(
                 {
                     "kind": "imports",
@@ -936,16 +944,32 @@ def extract_imports(text: str, language: str, path: str) -> list[dict[str, Any]]
     return edges
 
 
+def _import_statement(lines: list[str], index: int) -> str:
+    """The statement that ends on this line, joined when it was written over several lines."""
+    start = re.compile(r"^\s*(import|export|const|let|var)\b")
+    if start.match(lines[index]):
+        return lines[index]
+    statement = [lines[index]]
+    for line in reversed(lines[max(0, index - IMPORT_STATEMENT_LINES):index]):
+        line = re.sub(r"//.*$|/\*.*?\*/", " ", line)
+        if line.rstrip().endswith(";"):
+            break  # an earlier statement; this one does not start with a keyword
+        statement.append(line)
+        if start.match(line):
+            return " ".join(reversed(statement))
+    return lines[index]
+
+
 def extract_import_bindings(line: str, language: str) -> list[dict[str, str]]:
     bindings: list[dict[str, str]] = []
     if language in {"javascript", "javascript-react", "typescript", "typescript-react"}:
         from_match = re.search(r"^\s*import\s+(.+?)\s+from\s+['\"]", line)
         if from_match:
-            clause = from_match.group(1).strip()
+            clause = re.sub(r"^type\s+", "", from_match.group(1).strip())
             named_match = re.search(r"\{([^}]*)\}", clause)
             if named_match:
                 for item in named_match.group(1).split(","):
-                    parts = re.split(r"\s+as\s+", item.strip())
+                    parts = re.split(r"\s+as\s+", re.sub(r"^type\s+(?!as\b)", "", item.strip()))
                     if parts and parts[0]:
                         bindings.append(
                             {
@@ -988,22 +1012,156 @@ def _unique_existing(candidates: list[str], file_paths: set[str]) -> str | None:
     return existing[0] if len(existing) == 1 else None
 
 
-def resolve_import_target(
+def _without_comments(text: str) -> str:
+    """JavaScript or JSON source without its comments; quoted text is left alone."""
+    return re.sub(
+        r"(\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*')|//[^\n]*|/\*.*?\*/",
+        lambda match: match.group(1) or " ", text, flags=re.DOTALL,
+    )
+
+
+# (pattern with at most one `*`, folders or files it stands for)
+ImportAlias = tuple[str, list[str]]
+
+
+def _tsconfig_aliases(text: str, folder: str) -> list[ImportAlias]:
+    text = re.sub(r"(\"(?:\\.|[^\"\\])*\")|,(?=\s*[}\]])", lambda match: match.group(1) or "", _without_comments(text))
+    data = json.loads(text)
+    options = data.get("compilerOptions") if isinstance(data, dict) else None
+    if not isinstance(options, dict):
+        return []
+    base_url = options.get("baseUrl")
+    root = posixpath.join(folder, base_url if isinstance(base_url, str) else "")
+    paths = options.get("paths")
+    aliases = [
+        (pattern, [posixpath.normpath(posixpath.join(root, target)) for target in targets if isinstance(target, str)])
+        for pattern, targets in (paths.items() if isinstance(paths, dict) else ())
+        if isinstance(targets, list)
+    ]
+    if isinstance(base_url, str):
+        aliases.append(("*", [posixpath.normpath(posixpath.join(root, "*"))]))
+    return aliases
+
+
+def _babel_aliases(text: str, folder: str) -> list[ImportAlias]:
+    """`alias` and `root` of babel-plugin-module-resolver, where they are plain text."""
+    text = _without_comments(text)
+    if "module-resolver" not in text:
+        return []
+    aliases: list[ImportAlias] = []
+    for block in re.findall(r"\balias['\"]?\s*:\s*\{([^{}]*)\}", text):
+        for quoted, plain, target in re.findall(
+            r"(?:['\"]([^'\"\n]+)['\"]|([\w$]+))\s*:\s*['\"](\.[^'\"\n]*)['\"]", block
+        ):
+            name, target = (quoted or plain).rstrip("/"), posixpath.normpath(posixpath.join(folder, target))
+            if not name.startswith("^"):  # a regular expression
+                aliases += [(name, [target]), (f"{name}/*", [f"{target}/*"])]
+    for block in re.findall(r"\broot['\"]?\s*:\s*\[([^\]]*)\]", text):
+        roots = re.findall(r"['\"](\.[^'\"\n]*)['\"]", block)
+        aliases.append(("*", [posixpath.normpath(posixpath.join(folder, root, "*")) for root in roots]))
+    return aliases
+
+
+class ImportAliases:
+    """Short import paths (`@/services/pay`) declared in tsconfig, jsconfig or Babel files."""
+
+    def __init__(self, project: Path) -> None:
+        self.project = project
+        self._by_folder: dict[str, list[ImportAlias]] = {}
+
+    def _declared_in(self, folder: str) -> list[ImportAlias]:
+        if folder in self._by_folder:
+            return self._by_folder[folder]
+        aliases: list[ImportAlias] = []
+        try:
+            names = sorted(os.listdir(self.project / folder), key=lambda name: (len(name), name))
+        except OSError:
+            names = []
+        for name in names:
+            read = _tsconfig_aliases if TS_CONFIG_FILE.match(name) else (
+                _babel_aliases if BABEL_CONFIG_FILE.match(name) else None
+            )
+            relative = posixpath.join(folder, name)
+            if read is None or not _safe_repository_path(self.project, relative):
+                continue
+            try:
+                aliases += read((self.project / relative).read_text(encoding="utf-8-sig"), folder)
+            except (OSError, ValueError):
+                continue
+        self._by_folder[folder] = aliases
+        return aliases
+
+    def lookup(self, importer_path: str, specifier: str) -> tuple[list[str], bool]:
+        """Project paths the import may stand for, best first, and whether it is surely local."""
+        found: list[str] = []
+        local = specifier.startswith(("@/", "~/"))
+        folder = posixpath.dirname(importer_path)
+        while True:
+            matches: list[tuple[int, list[str]]] = []
+            for pattern, targets in self._declared_in(folder):
+                prefix, star, suffix = pattern.partition("*")
+                if not star and specifier == pattern:
+                    matches.append((len(specifier) + 1, targets))
+                elif (
+                    star and len(specifier) > len(prefix) + len(suffix)
+                    and specifier.startswith(prefix) and specifier.endswith(suffix)
+                ):
+                    rest = specifier[len(prefix):len(specifier) - len(suffix)]
+                    matches.append((len(prefix), [target.replace("*", rest, 1) for target in targets]))
+                else:
+                    continue
+                local = local or pattern != "*"
+            for _length, targets in sorted(matches, key=lambda match: -match[0]):
+                found.extend(posixpath.normpath(target) for target in targets)
+            if not folder:
+                return list(dict.fromkeys(found)), local
+            folder = posixpath.dirname(folder)
+
+
+def _js_module_files(base: str, importer_path: str, file_paths: set[str]) -> list[str]:
+    """Files an import of `base` can load: one, or one for each platform."""
+    if base in file_paths:
+        return [base]
+    own = PurePosixPath(PurePosixPath(importer_path).stem).suffix
+    platforms = PLATFORM_SUFFIXES if own not in PLATFORM_SUFFIXES or own == ".native" else (
+        (own,) if own == ".web" else (own, ".native")
+    )
+    stem, suffix = posixpath.splitext(base)
+    for name, suffixes in (
+        (base, JS_RESOLUTION_SUFFIXES),
+        (stem, COMPILED_SUFFIXES.get(suffix, ())),
+        (posixpath.normpath(f"{base}/index"), JS_RESOLUTION_SUFFIXES),
+    ):
+        found = {
+            _unique_existing([f"{name}{platform}{ending}" for ending in suffixes], file_paths)
+            for platform in ("", *platforms)
+        }
+        if found != {None}:
+            return sorted(path for path in found if path)
+    return []
+
+
+def resolve_import_targets(
+    importer_path: str, specifier: str, language: str, file_paths: set[str], aliases: ImportAliases | None = None
+) -> list[str]:
+    if language in {"javascript", "javascript-react", "typescript", "typescript-react"}:
+        if specifier.startswith("."):
+            bases = [posixpath.normpath(posixpath.join(posixpath.dirname(importer_path), specifier))]
+        else:
+            bases = aliases.lookup(importer_path, specifier)[0] if aliases else []
+        for base in bases:
+            found = _js_module_files(base, importer_path, file_paths)
+            if found:
+                return found
+        return []
+    target = _resolve_module_name(importer_path, specifier, language, file_paths)
+    return [target] if target else []
+
+
+def _resolve_module_name(
     importer_path: str, specifier: str, language: str, file_paths: set[str]
 ) -> str | None:
     importer_parent = PurePosixPath(importer_path).parent.as_posix()
-    if language in {"javascript", "javascript-react", "typescript", "typescript-react"}:
-        if not specifier.startswith("."):
-            return None
-        base = posixpath.normpath(posixpath.join(importer_parent, specifier))
-        candidates = [base]
-        if PurePosixPath(base).suffix:
-            return _unique_existing(candidates, file_paths)
-        candidates.extend(f"{base}{suffix}" for suffix in JS_RESOLUTION_SUFFIXES)
-        candidates.extend(
-            f"{base}/index{suffix}" for suffix in JS_RESOLUTION_SUFFIXES
-        )
-        return _unique_existing(candidates, file_paths)
 
     if language == "python":
         leading_dots = len(specifier) - len(specifier.lstrip("."))
@@ -1044,8 +1202,17 @@ def resolve_import_target(
     return None
 
 
+def _python_member_names(edge: dict[str, Any]) -> list[tuple[str, dict[str, str]]]:
+    """`from src.pay import core` may import the module `src.pay.core`: its name, and the binding."""
+    specifier = edge["specifier"]
+    return [
+        (specifier + ("" if specifier.endswith(".") else ".") + binding["imported"], binding)
+        for binding in edge.get("bindings", []) if binding["imported"] != specifier  # not `import src.pay`
+    ]
+
+
 def resolve_import_edges(
-    edges: list[dict[str, Any]], file_paths: set[str]
+    edges: list[dict[str, Any]], file_paths: set[str], aliases: ImportAliases | None = None
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     resolved_edges: list[dict[str, Any]] = []
     gaps: list[dict[str, Any]] = []
@@ -1053,20 +1220,32 @@ def resolve_import_edges(
         if edge.get("kind") != "imports":
             resolved_edges.append(edge)
             continue
-        resolved = resolve_import_target(
-            edge["path"], edge["specifier"], edge.get("language", ""), file_paths
+        language = edge.get("language", "")
+        specifier = edge["specifier"]
+        targets = [
+            (path, edge) for path in resolve_import_targets(edge["path"], specifier, language, file_paths, aliases)
+        ]
+        members = [
+            (path, {**edge, "specifier": name, "bindings": [{"imported": "*", "local": binding["local"]}]})
+            for name, binding in (_python_member_names(edge) if language == "python" else [])
+            for path in resolve_import_targets(edge["path"], name, language, file_paths)
+        ]
+        resolved_edges.extend(
+            {
+                **source,
+                "to": f"file:{path}",
+                "resolved": True,
+                "confidence": "inferred",
+                "analyzer": "static-import-resolver@1",
+            }
+            for path, source in targets + members
         )
-        updated = dict(edge)
-        if resolved:
-            updated.update(
-                {
-                    "to": f"file:{resolved}",
-                    "resolved": True,
-                    "confidence": "inferred",
-                    "analyzer": "static-import-resolver@1",
-                }
-            )
-        elif edge["specifier"].startswith("."):
+        if targets:
+            continue
+        resolved_edges.append(edge)
+        if not members and (
+            specifier.startswith(".") or (aliases is not None and aliases.lookup(edge["path"], specifier)[1])
+        ):
             gaps.append(
                 {
                     "code": "unresolved-local-import",
@@ -1075,7 +1254,6 @@ def resolve_import_edges(
                     "specifier": edge["specifier"],
                 }
             )
-        resolved_edges.append(updated)
     return resolved_edges, gaps
 
 
@@ -1302,7 +1480,7 @@ def build_application_map(project: Path) -> dict[str, Any]:
     file_paths = {
         node["path"] for node in nodes if node.get("kind") == "file"
     }
-    edges, import_gaps = resolve_import_edges(edges, file_paths)
+    edges, import_gaps = resolve_import_edges(edges, file_paths, ImportAliases(project))
     gaps.extend(import_gaps)
     call_edges, call_gaps = build_call_edges(source_texts, symbols_by_path, edges)
     edges.extend(call_edges)
@@ -4286,6 +4464,12 @@ JS_MODULE_FILE = re.compile(
 )
 
 
+def _python_import_roots(importer: str) -> list[str]:
+    """Folders an absolute import is looked up in: those above the file, and their `src`."""
+    folders = [parent.as_posix() for parent in PurePosixPath(importer).parents]
+    return [posixpath.normpath(posixpath.join(folder, sub)) for folder in folders for sub in ("", "src")]
+
+
 def _import_target_exists(project: Path, importer: str, specifier: str) -> bool:
     """Whether a local import that the map cannot resolve has a target on disk.
 
@@ -4298,8 +4482,18 @@ def _import_target_exists(project: Path, importer: str, specifier: str) -> bool:
         module = specifier.lstrip(".")
         for _ in range(len(specifier) - len(module) - 1):
             parent = posixpath.dirname(parent)
-        target = project / parent / module.replace(".", "/")
-        return target.is_dir() or any(target.with_name(target.name + ext).exists() for ext in (".py", ".pyi", ".so", ".pyd"))
+        module_path = module.replace(".", "/")
+        for folder in [parent] if specifier.startswith(".") else _python_import_roots(importer):
+            target = project / folder / module_path
+            if target.is_dir() or any(
+                target.with_name(target.name + ext).exists() for ext in (".py", ".pyi", ".so", ".pyd")
+            ):
+                return True
+        return False
+    if not specifier.startswith("."):
+        bases, _local = ImportAliases(project).lookup(importer, specifier)
+        # Without a declared alias there is nothing to compare with.
+        return not bases or any(_import_target_exists(project, "index.js", f"./{base}") for base in bases)
     base = posixpath.normpath(posixpath.join(parent, re.split(r"[?#]", specifier, maxsplit=1)[0]))
     if base.startswith("../"):
         return True  # outside the project; not ours to judge
@@ -4333,19 +4527,29 @@ def newly_broken_imports(
     links it still has to deleted files are used then.
     """
     delta = set(delta_files)
-    targets = {
-        (edge["path"], edge["specifier"]): edge["to"].split(":", 1)[1]
+    # Imports that led to a file this change touched, whatever way they are written.
+    candidates = {
+        (edge["path"], edge["specifier"]): 0
         for edge in before["edges"]
-        if edge.get("kind") == "imports" and edge.get("resolved") and edge.get("specifier", "").startswith(".")
+        if edge.get("kind") == "imports" and edge.get("resolved")
+        and edge["to"].split(":", 1)[1] in delta and _is_surely_local(edge)
     }
-    if after is before:
-        candidates = {key: 0 for key, target in targets.items() if target in delta}
-    else:
+    if after is not before:
+        unresolved: dict[tuple[str, str], int] = {}
+        for edge in after["edges"]:
+            if edge.get("kind") != "imports":
+                continue
+            if edge.get("resolved"):
+                candidates.pop((edge["path"], edge["specifier"]), None)
+                continue
+            for name in [edge["specifier"], *(name for name, _binding in _python_member_names(edge))]:
+                unresolved[(edge["path"], name)] = edge.get("line", 0)
+        candidates = {key: unresolved.get(key, 0) for key in candidates}
         old_gaps = _unresolved_imports(before)
-        candidates = {
-            key: line for key, line in _unresolved_imports(after).items()
-            if key not in old_gaps and (key[0] in delta or targets.get(key) in delta)
-        }
+        candidates.update(
+            (key, line) for key, line in _unresolved_imports(after).items()
+            if key not in old_gaps and key[0] in delta
+        )
     broken = []
     for (importer, specifier), line in sorted(candidates.items()):
         if _import_is_broken(project, importer, specifier, line):
@@ -4353,14 +4557,61 @@ def newly_broken_imports(
     return broken
 
 
+def _is_surely_local(edge: dict[str, Any]) -> bool:
+    """False for an absolute Python name that may as well be an installed or standard package."""
+    specifier = edge["specifier"]
+    if not edge["path"].endswith(".py") or specifier.startswith("."):
+        return True
+    if specifier.split(".", 1)[0] in getattr(sys, "stdlib_module_names", ()):
+        return False
+    module = specifier.replace(".", "/")
+    target = edge["to"].split(":", 1)[1]
+    return any(
+        target in (posixpath.normpath(f"{root}/{module}.py"), posixpath.normpath(f"{root}/{module}/__init__.py"))
+        for root in _python_import_roots(edge["path"])
+    )
+
+
+def _python_import_is_broken(project: Path, importer: str, text: str, specifier: str) -> bool:
+    edges = extract_imports(text, "python", importer)
+    if any(edge["specifier"] == specifier for edge in edges):
+        return not _import_target_exists(project, importer, specifier)
+    packages = [edge["specifier"] for edge in edges if specifier in (name for name, _ in _python_member_names(edge))]
+    if not packages or _import_target_exists(project, importer, specifier):
+        return False
+    # `from src.pay import core`: no such module any more, but the package may define the name itself.
+    dots = len(packages[0]) - len(packages[0].lstrip("."))
+    folders = _python_import_roots(importer)
+    if dots:
+        folders = [posixpath.normpath(posixpath.join(posixpath.dirname(importer), *[".."] * (dots - 1)))]
+    name = specifier.rsplit(".", 1)[1]
+    for folder in folders:
+        package = project / folder / packages[0].lstrip(".").replace(".", "/") / "__init__.py"
+        try:
+            source = package.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if re.search(rf"^(async def|def|class)\s+{name}\b|^{name}\s*[:=]", source, re.MULTILINE):
+            return False
+        if any(
+            binding["local"] == name and edge["specifier"].strip(".")
+            for edge in extract_imports(source, "python", "__init__.py") for binding in edge["bindings"]
+        ):
+            return False
+    return True
+
+
 def _import_is_broken(project: Path, importer: str, specifier: str, line: int) -> bool:
     try:
-        lines = (project / importer).read_text(encoding="utf-8", errors="replace").splitlines()
+        text = (project / importer).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
+    if importer.endswith(".py"):
+        return _python_import_is_broken(project, importer, text, specifier)
+    lines = text.splitlines()
     if 0 < line <= len(lines):
         lines = [lines[line - 1]]
-    quoted = re.escape(specifier) if importer.endswith(".py") else rf"['\"]{re.escape(specifier)}['\"]"
+    quoted = rf"['\"]{re.escape(specifier)}['\"]"
     # The map reads imports line by line, comments included; a comment breaks nothing.
     # `*` opens a comment line only at its start: `export * from "./pay"` is code.
     code = (re.sub(r"^\s*\*.*$|(^|\s)(//|#).*$|/\*.*?(\*/|$)", " ", text) for text in lines)

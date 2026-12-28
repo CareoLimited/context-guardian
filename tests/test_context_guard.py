@@ -2576,6 +2576,93 @@ class FileDiscoveryTests(unittest.TestCase):
             )
 
 
+class ImportResolutionTests(unittest.TestCase):
+    def _map(self, directory: str, files: dict[str, str]) -> dict:
+        project = Path(directory).resolve()
+        _write(project, files)
+        return context_guard.build_application_map(project)
+
+    def _links(self, files: dict[str, str]) -> tuple[set[tuple[str, str]], list[str]]:
+        """((importer, imported file), ...) and the imports reported as gaps."""
+        with tempfile.TemporaryDirectory() as directory:
+            data = self._map(directory, files)
+        links = {(e["path"], e["to"].split(":", 1)[1]) for e in data["edges"] if e["kind"] == "imports" and e["resolved"]}
+        gaps = [g["specifier"] for g in data["coverage_gaps"] if g["code"] == "unresolved-local-import"]
+        return links, gaps
+
+    def test_short_paths_from_tsconfig(self) -> None:
+        links, gaps = self._links({
+            "tsconfig.json": '{\n  // the app\n  "extends": "expo/tsconfig.base",\n  "compilerOptions": {\n'
+                             '    "paths": {"@/*": ["./src/*"], "@ui": ["./src/ui/index.ts"],},\n  },\n}\n',
+            "src/pay.ts": "export const pay = 1;\n",
+            "src/ui/index.ts": "export const ui = 1;\n",
+            "src/a.ts": 'import { pay } from "@/pay";\nimport { ui } from "@ui";\nimport React from "react";\n'
+                        'import { gone } from "@/gone";\n',
+        })
+        self.assertEqual(links, {("src/a.ts", "src/pay.ts"), ("src/a.ts", "src/ui/index.ts")})
+        self.assertEqual(gaps, ["@/gone"])
+
+    def test_short_paths_from_babel_and_base_url(self) -> None:
+        links, gaps = self._links({
+            "babel.config.js": "module.exports = { plugins: [\n  // ['module-resolver', { alias: { '@': './old' } }],\n"
+                               "  ['module-resolver', { alias: { '@': './src', services: './src/services' } }]] };\n",
+            "src/services/pay.js": "export const pay = 1;\n",
+            "src/a.js": "import { pay } from '@/services/pay';\n",
+            "src/b.js": "import { pay } from 'services/pay';\n",
+            "web/jsconfig.json": '{"compilerOptions": {"baseUrl": "."}}',
+            "web/parts/card.js": "export const card = 1;\n",
+            "web/c.js": "import { card } from 'parts/card';\nimport x from 'lodash/get';\n",
+        })
+        self.assertEqual(links, {
+            ("src/a.js", "src/services/pay.js"), ("src/b.js", "src/services/pay.js"), ("web/c.js", "web/parts/card.js"),
+        })
+        self.assertEqual(gaps, [])
+
+    def test_undeclared_short_path_is_a_gap(self) -> None:
+        links, gaps = self._links({"src/a.ts": 'import a from "@/pay";\nimport b from "~/pay";\nimport c from "@scope/x";\n'})
+        self.assertEqual((links, gaps), (set(), ["@/pay", "~/pay"]))
+
+    def test_platform_files_and_names_with_dots(self) -> None:
+        links, gaps = self._links({
+            "src/Card.ios.tsx": "export const Card = 1;\n",
+            "src/Card.android.tsx": "export const Card = 1;\n",
+            "src/user.service.ts": "export const user = 1;\n",
+            "src/util.ts": "export const util = 1;\n",
+            "src/Home.tsx": 'import { Card } from "./Card";\nimport { user } from "./user.service";\n'
+                            'import { util } from "./util.js";\n',
+            "src/Screen.ios.tsx": 'import { Card } from "./Card";\n',
+        })
+        self.assertEqual(links, {
+            ("src/Home.tsx", "src/Card.ios.tsx"), ("src/Home.tsx", "src/Card.android.tsx"),
+            ("src/Home.tsx", "src/user.service.ts"), ("src/Home.tsx", "src/util.ts"),
+            ("src/Screen.ios.tsx", "src/Card.ios.tsx"),
+        })
+        self.assertEqual(gaps, [])
+
+    def test_import_written_over_several_lines_keeps_its_names(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            data = self._map(directory, {
+                "src/pay.ts": "export function charge() {}\nexport function refund() {}\n",
+                "src/a.ts": 'import type { X } from "react";\nimport {\n  charge, // the main one\n  type Card,\n'
+                            '  refund as undo,\n} from "./pay";\nexport function run() {\n  charge();\n  undo();\n}\n',
+            })
+        calls = {(e["name"], e["to"].split(":")[3]) for e in data["edges"] if e["kind"] == "calls"}
+        self.assertEqual(calls, {("charge", "charge"), ("undo", "refund")})
+
+    def test_python_module_taken_from_its_package(self) -> None:
+        users = {
+            "src/a.py": "from src.pay import core\n",
+            "src/shop/b.py": "from ..pay import core\n",
+            "src/shop/c.py": "import src.pay.core\n",
+            "src/shop/d.py": "from ..pay.core import charge\n",
+            "src/pay/e.py": "from . import core as c\n",
+        }
+        for package in ({}, {"src/pay/__init__.py": ""}):
+            links, gaps = self._links({"src/pay/core.py": "def charge():\n    pass\n", **users, **package})
+            self.assertEqual({user for user, target in links if target == "src/pay/core.py"}, set(users))
+            self.assertEqual(gaps, [])
+
+
 class RemovedCodeTests(unittest.TestCase):
     def test_deleted_file_reports_its_users_and_the_broken_import(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -2662,6 +2749,55 @@ class RemovedCodeTests(unittest.TestCase):
                 run_id = context_guard.begin_run(project)["run_id"]
                 (project / "src/checkout/pay.ts").unlink()
                 self.assertEqual(_codes(context_guard.finish_run(project, run_id)), ["broken-import"], line)
+
+    def _finish_without(self, files: dict[str, str], deleted: str, **replaced: str) -> dict:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            _write(project, files)
+            context_guard.finish_run(project, context_guard.begin_run(project)["run_id"])
+            _git(project, "add", "-A")
+            _git(project, "commit", "-q", "-m", "more")
+            context_guard.refresh_map_if_stale(project)
+            run_id = context_guard.begin_run(project)["run_id"]
+            (project / deleted).unlink()
+            _write(project, replaced.get("then", {}))
+            return context_guard.finish_run(project, run_id)
+
+    def test_deleted_python_module_is_broken_however_it_was_imported(self) -> None:
+        for line in ("from src.checkout.core import charge", "import src.checkout.core", "from src.checkout import core",
+                     "from ..checkout import (\n    core,\n)"):
+            finish = self._finish_without({
+                "src/checkout/__init__.py": "", "src/checkout/core.py": "def charge():\n    pass\n",
+                "src/profile/use.py": f"{line}\n",
+            }, "src/checkout/core.py")
+            self.assertEqual(_codes(finish), ["broken-import"], line)
+            self.assertEqual(finish["untouched_features"], ["profile"], line)
+
+    def test_python_name_that_still_exists_is_not_broken(self) -> None:
+        files = {
+            "src/checkout/__init__.py": "", "src/checkout/core.py": "def charge():\n    pass\n",
+            "src/checkout/email.py": "x = 1\n", "src/profile/use.py": "from src.checkout import core\nimport email\n",
+        }
+        moved = {"src/checkout/__init__.py": "from .impl import core\n", "src/checkout/impl.py": "core = 1\n"}
+        self.assertEqual(_codes(self._finish_without(files, "src/checkout/core.py", then=moved)), [])
+        self.assertEqual(_codes(self._finish_without(files, "src/checkout/email.py")), [])
+
+    def test_short_path_to_a_deleted_file_is_broken(self) -> None:
+        finish = self._finish_without({
+            "tsconfig.json": '{"compilerOptions": {"paths": {"@/*": ["./src/*"]}}}',
+            "src/checkout/card.ts": "export const card = 1;\n",
+            "src/profile/a.ts": 'import { card } from "@/checkout/card";\n',
+            "src/profile/b.ts": 'import { saveCard } from "@/checkout/pay";\n',
+        }, "src/checkout/card.ts")
+        self.assertEqual(_codes(finish), ["broken-import"])
+        self.assertEqual(finish["issues"][0]["paths"], ["src/profile/a.ts"])
+
+    def test_undeclared_short_path_is_never_called_broken(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            run_id = context_guard.begin_run(project)["run_id"]
+            _write(project, {"src/profile/a.ts": 'import { card } from "@/checkout/card";\n'})
+            self.assertEqual(_codes(context_guard.finish_run(project, run_id)), [])
 
     def test_imports_a_bundler_resolves_are_not_called_broken(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

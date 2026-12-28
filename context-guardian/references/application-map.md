@@ -274,7 +274,12 @@ called `build`, `dist`, `coverage` or `vendor`, except `node_modules`, `Pods` an
 Without git those names are skipped.
 
 Import/call edges remain inferred rather than compiler-proven. The engine deliberately
-does not guess project-global same-name links. Package aliases, re-exports,
+does not guess project-global same-name links. Short import paths (`@/services/pay`) are
+followed when `tsconfig.json`, `jsconfig.json` or a plain `alias`/`root` of Babel's
+module-resolver declares them; `@/` and `~/` paths declared nowhere are reported as
+`unresolved-local-import`. An import of `./Card` links to every platform file it can load
+(`Card.ios.tsx`, `Card.android.tsx`), and `from src.pay import core` links to
+`src/pay/core.py`. Aliases computed in code, package `exports`/`imports`, re-exports,
 wildcard/namespace/default semantics, dynamic imports, overloads, method dispatch,
 callbacks, reflection, generated registries, and runtime dependency injection remain
 unresolved. It also does not yet implement behavioral flows, contracts, framework
