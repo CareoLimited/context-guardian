@@ -3264,7 +3264,7 @@ GENERIC_INTENT_WORDS = frozenset(
     fix add make change changed changes bug new use using want need work working
     app apps src source sources lib libs package packages component components screen screens page pages view views
     feature features service services module modules util utils helper helpers hook hooks common shared main index
-    context invariant invariants md mdx ts tsx js jsx mjs cjs json py swift kt java go rs dart
+    folder folders context invariant invariants md mdx ts tsx js jsx mjs cjs json py swift kt java go rs dart
     ve veya ile icin bir bu su o da de mi mu ne nasil neden cok daha gibi sonra once olan olarak var yok lutfen
     ekle duzelt degistir yap hata sorun yeni uygulama uygulamada ekran ekrani sayfa
     """.split()
@@ -3275,9 +3275,7 @@ INTENT_FEATURE_LIMIT = 3
 def _normalized_intent_terms(value: str) -> set[str]:
     """Return lightweight lexical variants without language-model dependencies."""
     # `Ödeme` and `ödeme` find a feature or folder called `odeme`.
-    folded = unicodedata.normalize("NFKD", value.replace("ı", "i").replace("İ", "i").lower())
-    folded = "".join(char for char in folded if not unicodedata.combining(char))
-    raw_terms = {token for token in re.findall(r"[^\W_]+", folded) if len(token) >= 2}
+    raw_terms = {token for token in re.findall(r"[^\W_]+", _latin_letters(value)) if len(token) >= 2}
     normalized = set(raw_terms)
     for term in raw_terms:
         if len(term) > 4 and term.endswith("ies"):
@@ -4777,6 +4775,24 @@ def _import_target_exists(project: Path, importer: str, specifier: str) -> bool:
     )
 
 
+def imports_of_deleted_files(
+    project: Path, map_data: dict[str, Any], delta_files: list[str]
+) -> list[dict[str, str]]:
+    """What `newly_broken_imports` finds, for a map that was only built after the change."""
+    deleted = {path for path in delta_files if not (project / path).exists()}
+    if not deleted:
+        return []
+    files = deleted | {node["path"] for node in map_data["nodes"] if node.get("kind") == "file"}
+    aliases = ImportAliases(project)
+    return [
+        {"file": importer, "import": specifier, "line": line}
+        for (importer, specifier), line in sorted(_unresolved_imports(map_data).items())
+        if deleted.intersection(resolve_import_targets(
+            importer, specifier, LANGUAGE_BY_SUFFIX.get(PurePosixPath(importer).suffix.lower(), ""), files, aliases
+        )) and _import_is_broken(project, importer, specifier, line)
+    ]
+
+
 def newly_broken_imports(
     project: Path, before: dict[str, Any], after: dict[str, Any], delta_files: list[str]
 ) -> list[dict[str, str]]:
@@ -5710,14 +5726,17 @@ def finish_run(
         item for item in carryover["broken_imports"]
         if _import_is_broken(project, item["file"], item["import"], 0)
     ]
-    if before is not None and after is not None:
-        if after is not before:
+    if after is not None:
+        if before is not None and after is not before:
             removed = previous_map_slice(before, after, delta_files)
             for key in ("nodes", "edges"):
                 carryover[key] = carryover[key] + [x for x in removed[key] if x not in carryover[key]]
         known = {(item["file"], item["import"]) for item in carryover["broken_imports"]}
         carryover["broken_imports"] += [
-            item for item in newly_broken_imports(project, before, after, delta_files)
+            item for item in (
+                newly_broken_imports(project, before, after, delta_files) if before is not None
+                else imports_of_deleted_files(project, after, delta_files)
+            )
             if (item["file"], item["import"]) not in known
         ]
 

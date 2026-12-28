@@ -144,7 +144,7 @@ context-guardian check-map --project <path> [--map <path>]
 Freshness compares file contents and the profile. `git_commit` only records where the map
 was made: a commit by itself does not make it stale. The map is local (`bootstrap` and
 `upgrade` add `.app-context/generated/` to `.gitignore`); in a fresh clone the first
-`finish` that has changes to check builds it.
+`finish` that has changes to check builds it, and reports imports of files the task deleted.
 
 `inspect` reports freshness as `map_status` / `map_freshness`. A stale map is the normal
 state of any working tree being edited, so it is recorded as a coverage gap (lower routing

@@ -91,8 +91,8 @@ Optional feature fields:
 - `hooks.preflight` (boolean, default `false`): when `true`, the start hook injects bounded
   feature routing for the user's prompt into each turn. Off by default so quiet turns cost
   nothing.
-- `map.auto_refresh` (boolean, default `true`): `finish` refreshes a stale generated map
-  before evaluating a task. Set `false` for repositories where a rebuild is too slow for a
+- `map.auto_refresh` (boolean, default `true`): `finish` builds a missing map and
+  refreshes a stale one before evaluating a task. Set `false` for repositories where a rebuild is too slow for a
   hook; the map is then refreshed manually with `refresh-map`.
 
 Validation commands should name things that exist. Bootstrap only proposes package.json

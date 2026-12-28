@@ -425,7 +425,12 @@ def _project_checks(project: Path) -> list[dict[str, str]]:
 
     map_file = project / context_guard.MAP_RELATIVE_PATH
     if not map_file.is_file():
-        checks.append(_check("warn", "Application map", "missing", f"{context_guard.CLI_COMMAND} build-map --project ."))
+        # Normal in a fresh clone, because the map is not in git.
+        checks.append(
+            _check("info", "Application map", "not built yet; the first finish with changes builds it")
+            if context_guard._map_auto_refresh_enabled(project)
+            else _check("warn", "Application map", "missing", f"{context_guard.CLI_COMMAND} build-map --project .")
+        )
     else:
         try:
             freshness = context_guard.check_map_freshness(

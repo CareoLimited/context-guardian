@@ -1964,6 +1964,27 @@ class MapAutoRefreshTests(unittest.TestCase):
             self.assertEqual(finish["map_refresh"]["status"], "created")
             self.assertEqual(finish["untouched_features"], ["profile"])
 
+    def test_a_deleted_file_is_missed_in_a_fresh_clone_too(self) -> None:
+        for imported in ("../checkout/pay", "@/checkout/pay"):
+            with self.subTest(imported=imported), tempfile.TemporaryDirectory() as directory:
+                project = _shop(directory)
+                _write(project, {
+                    "tsconfig.json": '{"compilerOptions": {"paths": {"@/*": ["./src/*"]}}}',
+                    "src/profile/settings.ts": f'import {{ saveCard }} from "{imported}";\n'
+                                               'import { gone } from "./gone_long_ago";\n',
+                })
+                _git(project, "commit", "-qam", "next")
+                (project / context_guard.MAP_RELATIVE_PATH).unlink()
+                run_id = context_guard.begin_run(project)["run_id"]
+                (project / "src/checkout/pay.ts").unlink()
+                for status in ("created", "fresh"):
+                    finish = context_guard.finish_run(project, run_id)
+                    self.assertEqual(finish["map_refresh"]["status"], status)
+                    broken = [issue for issue in finish["issues"] if issue["code"] == "broken-import"]
+                    self.assertEqual(len(broken), 1)
+                    self.assertIn(imported, broken[0]["message"])
+                    self.assertNotIn("gone_long_ago", broken[0]["message"])
+
     def test_rejects_non_boolean_auto_refresh(self) -> None:
         profile = valid_profile()
         profile["map"] = {"auto_refresh": "yes"}
@@ -3525,6 +3546,33 @@ class UnknownChangesTests(unittest.TestCase):
                         finish = context_guard.finish_run(project, run_id)
                 self.assertEqual(finish["decision"], "error")
 
+    def test_no_map_is_built_from_a_folder_git_cannot_read(self) -> None:
+        # Without git the ignored files are not known; they would all enter the map.
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            (project / context_guard.MAP_RELATIVE_PATH).unlink()
+            run_id = context_guard.begin_run(project)["run_id"]
+            _write(project, {"src/checkout/pay.ts": "b\n"})
+            head = (project / ".git" / "HEAD").read_text(encoding="utf-8")
+            (project / ".git" / "HEAD").unlink()
+            finish = context_guard.finish_run(project, run_id)
+            self.assertEqual((finish["decision"], finish["map_refresh"]["status"]), ("error", "skipped"))
+            self.assertFalse((project / context_guard.MAP_RELATIVE_PATH).exists())
+            (project / ".git" / "HEAD").write_text(head, encoding="utf-8")
+            finish = context_guard.finish_run(project, run_id)
+            self.assertEqual((finish["decision"], finish["map_refresh"]["status"]), ("allow", "created"))
+
+    def test_unusual_file_names_are_compared_with_the_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            names = ["src/checkout/öde me.ts", 'src/checkout/a"b.ts' if os.name != "nt" else "src/checkout/a'b.ts"]
+            _write(project, {name: "a\n" for name in names})
+            _git(project, "add", names[0])
+            run_id = context_guard.begin_run(project)["run_id"]
+            self.assertEqual(context_guard.finish_run(project, run_id)["changed_files"], [])
+            _write(project, {name: "b\n" for name in names})
+            self.assertEqual(sorted(context_guard.finish_run(project, run_id)["changed_files"]), sorted(names))
+
     def test_staged_files_before_the_first_commit(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory).resolve()
@@ -3566,6 +3614,13 @@ class FinishCostTests(unittest.TestCase):
                     finish = context_guard.finish_run(project, run_id)
                 self.assertEqual(compared.call_count, passes)
                 self.assertEqual((finish["decision"], finish["coverage_gaps"]), ("allow", []))
+            (project / context_guard.MAP_RELATIVE_PATH).unlink()
+            run_id = context_guard.begin_run(project)["run_id"]
+            _write(project, {"src/checkout/pay.ts": "export function saveCard() { return 2; }\n"})
+            with mock.patch.object(context_guard, "check_map_freshness") as compared:
+                finish = context_guard.finish_run(project, run_id)
+            self.assertEqual((compared.call_count, finish["map_refresh"]["status"]), (0, "created"))
+            self.assertEqual(finish["coverage_gaps"], [])
 
 
 class LifecycleFolderTests(unittest.TestCase):
@@ -3618,6 +3673,19 @@ class SharedFolderTests(unittest.TestCase):
                 finish = self._finish_with(_shop(directory), "other", first)
                 self.assertEqual(finish["decision"], "report")
                 self.assertIn("Another session", finish["summary"])
+                self.assertEqual(_codes(finish), ["unmapped-change"])
+                self.assertIn("New files: docs/other", finish["issues"][0]["action"])
+
+    def test_a_new_file_beside_a_known_one_and_another_session(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            run_id = context_guard.begin_run(project, session_id="mine")["run_id"]
+            context_guard.begin_run(project, session_id="other")
+            _write(project, {"src/checkout/pay.ts": "export function saveCard() { return 1; }\n",
+                             "src/new.ts": "export const a = 1;\n"})
+            finish = context_guard.finish_run(project, run_id)
+            self.assertEqual(_codes(finish), ["new-file-without-feature"])
+            self.assertIn("Another session", finish["summary"])
 
     def test_no_such_note_for_a_session_alone_or_long_gone(self) -> None:
         for other, first, idle in ((None, False, 0), ("mine", False, 0), ("other", True, 13 * 3600)):
@@ -3685,6 +3753,14 @@ class IntentSelectionTests(unittest.TestCase):
         self.assertEqual(self._ids("Fix the crash in the app when search is empty"), ["search"])
         self.assertEqual(self._ids("Make the app faster"), [])
         self.assertEqual(self._ids("tidy mobile code", ["mobile-chat", "mobile-search"]), [])
+
+    def test_words_find_the_ids_bootstrap_gives(self) -> None:
+        folders = ["Ödeme", "Størrelse", "決済"]
+        ids = [context_guard._feature_identifier(folder) for folder in folders]
+        self.assertEqual(self._ids("STØRRELSE bozuk", ids), [ids[1]])
+        self.assertEqual(self._ids("ödeme hatası", ids), [ids[0]])
+        self.assertTrue(ids[2].startswith("folder-"))
+        self.assertEqual(self._ids("rename the folder", ids), [])
 
     def test_only_the_best_few_are_selected(self) -> None:
         self.assertEqual(len(self._ids("checkout profile search settings chat")), 3)

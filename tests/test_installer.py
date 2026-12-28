@@ -195,6 +195,10 @@ class CliTests(unittest.TestCase):
             self.assertEqual(checks["Claude Code hooks"], "ok")
             self.assertEqual(checks["AGENTS.md instructions"], "ok")
             self.assertNotIn("Cursor skill", checks)  # not used on this machine
+            (project / context_guard.MAP_RELATIVE_PATH).unlink()  # as in a fresh clone
+            checks = {c["check"]: c["status"]
+                      for c in installer.run_doctor(home, context_guard.PACKAGE_ROOT, project)["checks"]}
+            self.assertEqual(checks["Application map"], "info")
 
             text = run_cli(home, "doctor", "--project", str(project)).stdout
             self.assertIn("fix: context-guardian install --agent claude-code", text)
