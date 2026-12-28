@@ -41,7 +41,7 @@
   <rect x="45" y="230" width="238" height="26" fill="var(--green-bg)"/>
   <text class="mono code" x="56" y="248"><tspan fill="var(--green)">+</tspan>  return amount &gt;= 0;</text>
   <text class="body" x="44" y="306">The diff looks finished.</text>
-  <text class="body muted" x="44" y="328">But other code depends on pay(),</text>
+  <text class="body muted" x="44" y="328">But other code uses saveCard(),</text>
   <text class="body muted" x="44" y="348">and the agent never opened it.</text>
 
   <path class="arrow" d="M312 268 h20 M324 260 l8 8 l-8 8"/>
