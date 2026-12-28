@@ -1364,6 +1364,7 @@ def build_application_map(project: Path) -> dict[str, Any]:
         "project_content_sha256": content_hash.hexdigest(),
         "inventory_source": inventory_source,
         "profile_app_id": profile["app_id"] if profile else None,
+        "profile_sha256": _hash_file(project / PROFILE_RELATIVE_PATH),
         "summary": {
             "repository_file_count": len(files),
             "indexed_node_count": len(nodes),
@@ -1507,8 +1508,10 @@ def check_map_freshness(project: Path, map_data: dict[str, Any]) -> dict[str, An
         stale_reasons.append(f"{len(deleted_files)} file(s) deleted")
     if modified_files:
         stale_reasons.append(f"{len(modified_files)} file(s) modified")
-    if map_commit and current_commit and map_commit != current_commit and not (added_files or deleted_files or modified_files):
-        stale_reasons.append(f"commit changed ({map_commit[:8]} -> {current_commit[:8]})")
+    # A commit alone changes nothing the map describes. The profile does: it says
+    # which feature owns a file. Maps of earlier versions do not record it.
+    if map_data.get("profile_sha256", False) not in (False, _hash_file(project / PROFILE_RELATIVE_PATH)):
+        stale_reasons.append("profile changed")
 
     is_fresh = len(stale_reasons) == 0
 
@@ -3431,6 +3434,7 @@ GITIGNORE_ENTRIES = (
     ".app-context/runs/",
     ".app-context/findings.json",
     ".app-context/watcher.json",
+    ".app-context/generated/",
 )
 AGENTS_START = "<!-- context-guardian:start -->"
 AGENTS_END = "<!-- context-guardian:end -->"
@@ -4182,15 +4186,14 @@ def upgrade_project(
             if not (project / ref).is_file():
                 findings.append({"code": "missing-reference-file", "path": ref})
 
-    tracked_state = git_output(
-        project, ["ls-files", "--", ".app-context/runs", ".app-context/findings.json", ".app-context/watcher.json"]
-    )
+    local_state = [entry.rstrip("/") for entry in GITIGNORE_ENTRIES]
+    tracked_state = git_output(project, ["ls-files", "--", *local_state])
     if tracked_state:
         findings.append(
             {
                 "code": "runtime-state-tracked-by-git",
                 "count": len(tracked_state),
-                "action": "git rm -r --cached .app-context/runs .app-context/findings.json .app-context/watcher.json",
+                "action": f"git rm -r --cached --ignore-unmatch {' '.join(local_state)}",
             }
         )
 
@@ -4886,9 +4889,17 @@ def _refresh_map(
     """
     project = project.expanduser().resolve()
     target = map_path if map_path.is_absolute() else project / map_path
-    if not target.is_file():
-        return {"status": "absent"}, None, None, None
     refresh = _map_auto_refresh_enabled(project)
+    if not target.is_file():
+        # The map is not in git, so a fresh clone starts without one.
+        if not refresh or _loaded_profile(project) is None:
+            return {"status": "absent"}, None, None, None
+        try:
+            built = build_application_map(project)
+            write_application_map(project, built, map_path)
+        except (MapError, OSError, ValueError) as exc:
+            return {"status": "error", "error": str(exc)}, None, None, None
+        return {"status": "created"}, None, built, {"status": "fresh", "is_fresh": True, "stale_reasons": []}
     existing: dict[str, Any] | None = None
     try:
         existing = load_application_map(project, map_path)

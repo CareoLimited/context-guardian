@@ -58,7 +58,7 @@ Per application, Context Guardian keeps:
 .app-context/
   profile.json               features, triggers, invariants, validation commands
   invariants/, features/     curated notes the profile points to
-  generated/                 the code-derived map
+  generated/                 the code-derived map, ignored by git
   runs/, watcher.json          per-turn state, ignored by git
 ```
 

@@ -137,7 +137,7 @@ anything.
   profile.json         features, path triggers, invariants, validation commands   (commit)
   features/*.md        what each feature is and must keep doing                   (commit)
   invariants/*.md      rules that apply to every change                           (commit)
-  generated/           the code-derived map, refreshed automatically              (commit)
+  generated/           the code-derived map, built and refreshed automatically    (ignored)
   runs/ watcher.json   per-turn state                                             (ignored)
 ```
 

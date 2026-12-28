@@ -1941,6 +1941,29 @@ class MapAutoRefreshTests(unittest.TestCase):
             self.assertNotIn("stale-application-map", [i["code"] for i in result["issues"]])
             self.assertIn("stale-application-map", [g["code"] for g in result["coverage_gaps"]])
 
+    def test_a_commit_alone_does_not_make_the_map_stale_but_a_profile_change_does(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            _git(project, "commit", "-q", "--allow-empty", "-m", "next")
+            data = context_guard.load_application_map(project, context_guard.MAP_RELATIVE_PATH)
+            self.assertTrue(context_guard.check_map_freshness(project, data)["is_fresh"])
+            profile = _shop_profile()
+            profile["features"][0]["triggers"].append("src/cart/**")
+            _write(project, {".app-context/profile.json": json.dumps(profile)})
+            self.assertEqual(context_guard.check_map_freshness(project, data)["stale_reasons"], ["profile changed"])
+            del data["profile_sha256"]  # a map written by an earlier version
+            self.assertTrue(context_guard.check_map_freshness(project, data)["is_fresh"])
+
+    def test_finish_builds_the_map_a_fresh_clone_does_not_have(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            (project / context_guard.MAP_RELATIVE_PATH).unlink()
+            run_id = context_guard.begin_run(project)["run_id"]
+            _write(project, {"src/checkout/pay.ts": "export function saveCard() { return 1; }\n"})
+            finish = context_guard.finish_run(project, run_id)
+            self.assertEqual(finish["map_refresh"]["status"], "created")
+            self.assertEqual(finish["untouched_features"], ["profile"])
+
     def test_rejects_non_boolean_auto_refresh(self) -> None:
         profile = valid_profile()
         profile["map"] = {"auto_refresh": "yes"}
@@ -2226,7 +2249,8 @@ class UpgradeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory)
             (project / ".gitignore").write_text(
-                "node_modules/\n.app-context/runs/\n.app-context/findings.json\n.app-context/watcher.json\n",
+                "node_modules/\n.app-context/runs/\n.app-context/findings.json\n.app-context/watcher.json\n"
+                ".app-context/generated/\n",
                 encoding="utf-8",
             )
             self.assertEqual(context_guard.merge_gitignore(project)["change"], "unchanged")
