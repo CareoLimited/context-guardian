@@ -396,6 +396,8 @@ def load_profile(project: Path) -> dict[str, Any]:
 GIT_TIMEOUT_SECONDS = 15.0
 GIT_PAUSE_SECONDS = 30.0
 GIT_HOOK_SECONDS = 40.0
+GIT_SILENT = "git did not answer"
+GIT_TIME_USED_UP = "git took too long to answer"
 _git_silent_since: dict[str, float] = {}
 _git_seconds_left: float | None = None  # None: no common limit
 
@@ -411,16 +413,25 @@ def git_time_limit(seconds: float) -> Iterator[None]:
         _git_seconds_left = outer
 
 
+def git_was_silent(reason: str) -> bool:
+    """Whether a recorded cause was a silent git, which may answer next time.
+
+    A missing git or repository stays missing until a person does something. The cause is
+    kept as text in run records, so it is recognised by its text.
+    """
+    return GIT_SILENT in reason or GIT_TIME_USED_UP in reason
+
+
 def _run_git(project: Path, args: list[str], **options: Any) -> subprocess.CompletedProcess[Any]:
     global _git_seconds_left
-    timed_out = f"git did not answer within {GIT_TIMEOUT_SECONDS:g} seconds"
+    timed_out = f"{GIT_SILENT} within {GIT_TIMEOUT_SECONDS:g} seconds"
     silent_since = _git_silent_since.get(str(project))
     if silent_since is not None and time.monotonic() - silent_since < GIT_PAUSE_SECONDS:
         raise GitTimeout(timed_out)
     seconds = GIT_TIMEOUT_SECONDS
     if _git_seconds_left is not None and _git_seconds_left < seconds:
         seconds = _git_seconds_left
-        timed_out = "git took too long to answer, so the time of this hook was used up"
+        timed_out = f"{GIT_TIME_USED_UP}, so the time of this hook was used up"
         if seconds <= 0:
             _git_silent_since[str(project)] = time.monotonic()
             raise GitTimeout(timed_out)
@@ -4626,6 +4637,26 @@ def files_without_feature(
     return found
 
 
+def triggers_without_file(project: Path, all_files: list[str], profile: dict[str, Any]) -> dict[str, list[str]]:
+    """Trigger -> features that list it, for triggers no file of the project matches.
+
+    A plain path or a whole folder (`.claude/**`) that exists counts as found, since git may ignore it.
+    """
+    def is_there(pattern: str) -> bool:
+        path = re.sub(r"/\*\*?$", "", pattern)
+        return not any(char in path for char in "*?[") and os.path.lexists(project / path)
+
+    listed: dict[str, list[str]] = {}
+    for feature in profile["features"]:
+        for pattern in dict.fromkeys(feature["triggers"]):
+            listed.setdefault(pattern, []).append(feature["id"])
+    return {
+        pattern: features for pattern, features in listed.items()
+        if not any(path_matches(path, pattern) for path in all_files)
+        and not is_there(pattern)
+    }
+
+
 def describe_files_without_feature(found: dict[str, str | None]) -> str:
     return ", ".join(
         path + (f" (closest feature: {feature})" if feature else "")
@@ -6169,6 +6200,11 @@ def finish_run(
             "Describe them and ask before changing anything."
         )
 
+    partly_unverified = next(
+        (gap["reason"] for gap in coverage_gaps if gap["code"] == "new-files-and-twins-unknown"), None
+    )
+    if partly_unverified:
+        summary += f" New files and platform twins were not fully checked: {partly_unverified}."
     if issues and unverified:
         summary += f" Code changes were not checked, because git could not tell what changed: {unverified}"
     shared = bool((issues or untouched) and other_sessions_at_work(project, record))
@@ -6205,6 +6241,7 @@ def finish_run(
             else ""
         ),
         **({"unverified": unverified} if unverified else {}),
+        **({"partly_unverified": partly_unverified} if partly_unverified else {}),
         **({"other_sessions": True} if shared else {}),
         "error_count": len(errors),
         "warning_count": len(warnings),

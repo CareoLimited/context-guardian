@@ -612,6 +612,62 @@ class UncheckedTurnTests(unittest.TestCase):
                 _hook(project, runtime, start)
                 self.assertEqual(_hook(project, runtime, stop), {})
 
+    def _silent_hook(self, project: Path, runtime: str, event: str, silent: str) -> dict:
+        """A hook whose git times out for the calls `silent` (an expression over `args` and `delta_known`) selects."""
+        script = (
+            f"import sys; sys.path.insert(0, {str(MODULE_PATH.parent)!r}); import runtime_connector as r\n"
+            "guard, delta_known = r.context_guard, False\n"
+            "real, refresh = guard._run_git, guard._refresh_map\n"
+            "def run_git(project, args, **options):\n"
+            f"    if {silent}: raise guard.GitTimeout(guard.GIT_SILENT + ' within 15 seconds')\n"
+            "    return real(project, args, **options)\n"
+            "def refresh_map(*args):\n"
+            "    global delta_known\n"
+            "    result = refresh(*args)\n"
+            "    delta_known = True\n"
+            "    return result\n"
+            "guard._run_git, guard._refresh_map = run_git, refresh_map\n"
+            f"sys.exit(r.main(['--runtime', {runtime!r}, '--event', {event!r}]))"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", script], input=json.dumps({"session_id": "s"}), check=True,
+            stdout=subprocess.PIPE, text=True, cwd=str(project),
+            env={**_shaped_env(), "CLAUDE_PROJECT_DIR": str(project), "GEMINI_PROJECT_DIR": str(project)},
+        )
+        return json.loads(proc.stdout)
+
+    def test_every_turn_a_silent_git_left_unchecked_is_named(self) -> None:
+        for runtime, start, stop in InterruptedTurnTests.RUNTIMES:
+            for silent_at_start in (False, True):  # the cause then comes from the run record
+                with self.subTest(runtime=runtime, silent_at_start=silent_at_start), \
+                        tempfile.TemporaryDirectory() as directory:
+                    project = _shop(Path(directory).resolve())
+                    for _turn in range(3):
+                        if silent_at_start:
+                            self._silent_hook(project, runtime, start, "True")
+                            answer = _hook(project, runtime, stop)
+                        else:
+                            _hook(project, runtime, start)
+                            answer = self._silent_hook(project, runtime, stop, "True")
+                        self.assertEqual(set(answer), {"systemMessage"})
+                        self.assertIn("was not checked", answer["systemMessage"])
+
+    def test_the_person_hears_when_only_the_last_part_was_not_checked(self) -> None:
+        for runtime, start, stop in InterruptedTurnTests.RUNTIMES:
+            with self.subTest(runtime=runtime), tempfile.TemporaryDirectory() as directory:
+                project = _shop(Path(directory).resolve())
+                for turn in range(2):
+                    _hook(project, runtime, start)
+                    (project / "src/checkout/pay.ts").write_text(f"export const x = {turn};\n", encoding="utf-8")
+                    (project / f"src/new{turn}.ts").write_text("export const a = 1;\n", encoding="utf-8")
+                    answer = self._silent_hook(project, runtime, stop, "delta_known")
+                    self.assertNotIn("decision", answer)
+                    self.assertIn("were not fully checked: git did not answer", answer["systemMessage"])
+                    if turn == 0 and runtime == "gemini-cli":  # the note of the turn is not lost
+                        self.assertIn("features you did not edit", answer["systemMessage"])
+                    if "hookSpecificOutput" in answer:  # the pass after a note
+                        _hook(project, runtime, stop)
+
 
 class ForeignFindingsTests(unittest.TestCase):
     ENTRY = {"fingerprint": "x", "delivered": False,

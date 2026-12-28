@@ -82,7 +82,10 @@ context-guardian hook [--project <path>] --runtime claude-code|gemini-cli|generi
   blocks exactly once with the instruction to describe the findings to the
   user and ask; the run mapping is cleared first, so the follow-up completion event finds
   no active run and ends the turn. `error` (git could not tell what changed) blocks nothing;
-  the user reads it as `systemMessage`, once per session and cause.
+  the user reads it as `systemMessage`, after every turn when git was silent and once per session
+  for a lasting cause such as a missing repository. When git falls silent only at the end, the
+  outcome stays what it is and the same message says that new files and platform twins were not
+  fully checked.
 - **Interrupted turns**: a turn stopped by the user never reaches the completion event. The
   next start event of the same session goes on with its run and baseline, unless that run has
   been idle for 12 hours, so the changes made before the interruption are still checked.
@@ -180,7 +183,7 @@ These warnings follow from this and from the baseline:
   output).
 - `new-file-without-feature`: a source file added by this task matches no feature trigger. The
   warning names the closest feature. It comes only while the file is new; `doctor` lists every
-  file that belongs to no feature.
+  file that belongs to no feature, and every trigger that matches no file.
 - `unsynchronized-platform-twin`: one side of a platform pair changed. With `twin_project` in
   the profile this includes files shared with the application in the folder next to this one.
 - `context-files-changed`: the profile or a rule changed, or any curated file was deleted. An

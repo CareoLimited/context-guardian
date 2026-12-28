@@ -206,7 +206,8 @@ known to write, delete, deploy or push, but not the programs it starts; `safe` m
 ### 2026-12-28: Unknown is not clean
 
 - When git does not answer, `finish` returns `error` with the cause instead of `allow`. Hooks tell
-  the user once per session and do not block, because the agent cannot repair it. Comparing the
+  the user and do not block, because the agent cannot repair it: every time when git was silent,
+  once per session for a lasting cause such as a missing repository. Comparing the
   whole folder without git was rejected: build output would be reported as changes.
 - The next prompt after an interrupted turn goes on with that turn's baseline.
 - A change is not attributed to a session. When sessions overlap in a folder, the report says so.
@@ -220,7 +221,8 @@ known to write, delete, deploy or push, but not the programs it starts; `safe` m
 - Notes that lead outside the project are listed but not handed to an agent. The profile stays
   valid, because an earlier version accepted them and a refused profile checks nothing.
 - Git has 15 seconds to answer, and all calls of one hook together have 40, less than the hook
-  itself, so that silence is reported too. What was left out after that is a coverage gap.
+  itself, so that silence is reported too. What was left out after that is a coverage gap,
+  and the summary the user reads names it.
 - Shells differ in comments, globs and splitting. Text they read differently needs approval; the
   classifier does not guess which shell runs it. Variables are on a list of harmless ones.
 - The files are compared with the map once per `finish`; the result is handed on.

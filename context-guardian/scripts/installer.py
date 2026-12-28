@@ -536,6 +536,15 @@ def _profile_reach_checks(project: Path) -> list[dict[str, str]]:
         ))
     elif total:
         checks.append(_check("ok", "Features", f"all {total} source files belong to a feature"))
+    unused = context_guard.triggers_without_file(project, files, profile)
+    if unused:
+        listed = [f"{pattern} ({', '.join(features)})" for pattern, features in unused.items()]
+        checks.append(_check(
+            "info", "Triggers",
+            f"{len(unused)} match no file: {', '.join(listed[:5])}"
+            + (f" and {len(listed) - 5} more" if len(listed) > 5 else ""),
+            "Correct or delete them in .app-context/profile.json, unless the files are still to come",
+        ))
     twin = profile.get("twin_project")
     if twin and not (project.parent / Path(twin).name).is_dir():
         checks.append(_check("warn", "Twin project", f"{twin} is not there; files are not compared",

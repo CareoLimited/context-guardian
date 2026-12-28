@@ -324,6 +324,31 @@ class CliTests(unittest.TestCase):
                 "2 of 3 source files belong to no feature: lone.ts, src/auth/b.tsx (closest feature: auth)",
             )
             self.assertEqual(checks["Twin project"]["status"], "warn")
+            self.assertNotIn("Triggers", checks)
+
+    def test_doctor_names_triggers_that_match_no_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / "app"
+            for name in ("src/auth/a.ts", ".claude/settings.json", "local.env.ts"):
+                (project / name).parent.mkdir(parents=True, exist_ok=True)
+                (project / name).write_text("{}\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            (project / ".gitignore").write_text(".claude/\nlocal.env.ts\n", encoding="utf-8")
+            (project / ".app-context").mkdir()
+            there = ["src/auth/**", ".claude/**", "local.env.ts"]  # the last two are only ignored by git
+            profile = {
+                "schema_version": 1, "app_id": "app", "display_name": "App",
+                "features": [
+                    {"id": "auth", "triggers": [*there, ".flow-*.yml", "src/gone/**"], "references": ["a.md"]},
+                    {"id": "tools", "triggers": [".flow-*.yml", "src/auth/old.ts"], "references": ["b.md"]},
+                ],
+            }
+            (project / ".app-context" / "profile.json").write_text(json.dumps(profile), encoding="utf-8")
+            check = self._check(directory, project, "Triggers")
+            self.assertEqual(
+                (check["status"], check["detail"]),
+                ("info", "3 match no file: .flow-*.yml (auth, tools), src/gone/** (auth), src/auth/old.ts (tools)"),
+            )
 
 
     def _bootstrapped(self, directory: str) -> Path:

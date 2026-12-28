@@ -111,26 +111,39 @@ def _take_turn_note(project: Path, session_id: str, finish_res: dict[str, Any]) 
     return f"{note}\n{context_guard.SHARED_FOLDER_NOTE}" if finish_res.get("other_sessions") else note
 
 
-def _unverified_result(project: Path, session_id: str, run_id: str, finish_res: dict[str, Any]) -> dict[str, Any]:
-    """The check itself was impossible: the person hears it, once per session and cause.
+def _unverified_message(project: Path, session_id: str, finish_res: dict[str, Any]) -> dict[str, str]:
+    """What the person hears when all or part of the check was impossible.
 
-    Nothing the agent does would change it, so the turn is not held up.
+    A silent git may answer in the next turn, so every turn it left unchecked is named.
+    A cause that lasts, such as a folder without a repository, is told once per session.
     """
-    result = {
+    message = {"systemMessage": f"Context Guardian: {finish_res['summary']}"}
+    for key in ("unverified", "partly_unverified"):
+        cause = finish_res.get(key)
+        if not cause:
+            continue
+        if context_guard.git_was_silent(cause):
+            return message
+        name = _notes_filename(session_id)
+        state = _load_session_file(project, name)
+        if state.get(key) != cause:
+            state[key] = cause
+            _write_json_atomic(
+                context_guard.project_write_path(project, context_guard.RUNS_RELATIVE_PATH / name), state
+            )
+            return message
+    return {}
+
+
+def _unverified_result(project: Path, session_id: str, run_id: str, finish_res: dict[str, Any]) -> dict[str, Any]:
+    """The check itself was impossible. Nothing the agent does would change it, so the turn is not held up."""
+    return {
         "decision": "allow",
         "run_id": run_id,
         "run_status": finish_res["run_status"],
         "summary": finish_res["summary"],
+        **_unverified_message(project, session_id, finish_res),
     }
-    name = _notes_filename(session_id)
-    state = _load_session_file(project, name)
-    if state.get("unverified") != finish_res["unverified"]:
-        state["unverified"] = finish_res["unverified"]
-        _write_json_atomic(
-            context_guard.project_write_path(project, context_guard.RUNS_RELATIVE_PATH / name), state
-        )
-        result["systemMessage"] = f"Context Guardian: {finish_res['summary']}"
-    return result
 
 
 def _set_pending_note(project: Path, session_id: str, note: str | None) -> str | None:
@@ -364,6 +377,7 @@ def handle_claude_code_event(
             "decision": "allow",
             "run_id": run_id,
             "summary": finish_res["summary"],
+            **_unverified_message(project, session_id, finish_res),
         }
         if note:
             # `additionalContext` is Claude Code's non-error feedback at the end
@@ -428,13 +442,14 @@ def handle_gemini_cli_event(
             "decision": "allow",
             "run_id": run_id,
             "summary": finish_res["summary"],
+            **_unverified_message(project, session_id, finish_res),
         }
         if note:
             # At the end of a turn Gemini CLI offers only `deny`, which rejects
             # the answer. The person sees the note now; the agent gets it with
             # the next prompt.
             _set_pending_note(project, session_id, note)
-            result["systemMessage"] = note
+            result["systemMessage"] = "\n".join(filter(None, (result.get("systemMessage"), note)))
         return result
 
     return {"decision": "allow", "warning": f"unhandled event: {event}"}
