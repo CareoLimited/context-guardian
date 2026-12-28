@@ -212,3 +212,19 @@ known to write, delete, deploy or push, but not the programs it starts; `safe` m
   could ship that file and have its text read as a finding. An old file is ignored.
 - Profile paths that lead outside the project are invalid.
 - The files are compared with the map once per `finish`; the result is handed on.
+
+### 2026-12-28: See more of the code, and keep the map local
+
+- The generated map is ignored by git and no longer stale after a commit: only file contents
+  and the profile count. A committed map was out of date the moment it was committed. A fresh
+  clone builds it at the first `finish` with changes.
+- `.gitignore` decides what is not source, not folder names such as `build` or `coverage`.
+- One import can link to several files: every platform variant, or a Python package and the
+  module taken from it. Aliases are read from tsconfig and Babel files as text; the
+  configuration is never executed.
+- A new source file without a feature is a warning while it is new. Older ones are only listed
+  by `doctor`, because the same list at every edit would be ignored.
+- `twin_project` compares two repositories without a list of shared files: a file is shared
+  when the twin still has what this project had before the change. It accepts only a folder
+  next to the project, reads it and never writes there, and is off until a person sets it.
+- Refreshing a map runs the code that builds it.

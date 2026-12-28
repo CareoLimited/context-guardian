@@ -31,7 +31,8 @@ maps an application's features, invariants and validation commands, and checks e
 change against that map.
 
 > **Status: alpha.** Built for and used on React Native / Expo mobile applications.
-> Imports and calls are resolved for TypeScript, JavaScript, and Python; Swift, Kotlin,
+> Imports (also `@/` paths declared in `tsconfig.json` or Babel) and calls are resolved for
+> TypeScript, JavaScript, and Python; Swift, Kotlin,
 > Dart, Go, and other languages get lighter, pattern-based symbol extraction. Expect
 > rough edges, and keep your tests: Context Guardian selects context and checks, it does
 > not prove behaviour.
@@ -62,6 +63,10 @@ context-guardian doctor
 map, and adds the integration files listed below. It ends with how much of your source
 belongs to a feature ("87 of 124 source files"). Review `.app-context/profile.json`, add
 triggers for what is missing, and commit it with the rest.
+
+If the iOS and Android applications are two repositories that share files, set
+`"twin_project": "../android"` in one profile and `"../ios"` in the other: a shared file that
+is changed on one side only is then reported.
 
 **Start the agent in the application's folder.** Agents read hooks only from the folder
 they are started in, not from folders below it. If you work from a folder that holds
@@ -177,7 +182,7 @@ edits the profile or a rule, or deletes any of them. The map is regenerated from
 | `preflight-intent --intent "<task>"` | Which features and notes a task description points to |
 | `inspect` | Context for the current diff |
 | `query-map` / `impact-map` | Bounded neighbourhoods of the code map |
-| `check-twins` | iOS / Android counterparts changed together, or intentionally not |
+| `check-twins` | iOS / Android counterparts changed together, or intentionally not; with `twin_project` in the profile also across two repositories |
 | `inspect-safety`, `trust` | Command risk tiers; your own approvals |
 | `install` / `uninstall` / `doctor` | Agent setup on this machine; health check |
 

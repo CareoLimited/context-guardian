@@ -82,6 +82,12 @@ Optional feature fields:
   included in `read` references.
 - `intentional_differences`: array of repository-relative path glob patterns documenting
   accepted cross-platform divergences, suppressing false-positive twin synchronization warnings.
+- `twin_project`: the same application for the other platform when it lives in its own
+  repository, as a folder next to this one (`"../android"`). A changed file counts as shared
+  when the twin still has the content this project had before the change; changing it only
+  here is an `unsynchronized-platform-twin` warning. Files that already differ never come
+  up, `intentional_differences` silences the rest, and the twin is only read. Set it in both
+  profiles.
 - `hooks.preflight` (boolean, default `false`): when `true`, the start hook injects bounded
   feature routing for the user's prompt into each turn. Off by default so quiet turns cost
   nothing.

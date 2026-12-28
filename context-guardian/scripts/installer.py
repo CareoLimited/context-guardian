@@ -435,6 +435,36 @@ def _project_checks(project: Path) -> list[dict[str, str]]:
                                  "up to date" if freshness.get("is_fresh") else "out of date; refreshed at the next finish"))
         except context_guard.MapError as exc:
             checks.append(_check("warn", "Application map", str(exc), f"{context_guard.CLI_COMMAND} build-map --project ."))
+    return checks + _profile_reach_checks(project)
+
+
+def _profile_reach_checks(project: Path) -> list[dict[str, str]]:
+    """What the profile does not reach: files of no feature, and a twin that is not there."""
+    try:
+        profile = context_guard.load_profile(project)
+        files = context_guard.repository_files(project)[0]
+    except (context_guard.ProfileError, context_guard.MapError):
+        return []  # reported above
+    try:
+        map_data = context_guard.load_application_map(project, context_guard.MAP_RELATIVE_PATH)
+    except context_guard.MapError:
+        map_data = None
+    checks = []
+    total = len(context_guard.source_files(files))
+    found = context_guard.files_without_feature(files, profile, map_data)
+    if found:
+        checks.append(_check(
+            "info", "Features",
+            f"{len(found)} of {total} source files belong to no feature: "
+            + context_guard.describe_files_without_feature(found),
+            "Add them to `triggers` in .app-context/profile.json",
+        ))
+    elif total:
+        checks.append(_check("ok", "Features", f"all {total} source files belong to a feature"))
+    twin = profile.get("twin_project")
+    if twin and not (project.parent / Path(twin).name).is_dir():
+        checks.append(_check("warn", "Twin project", f"{twin} is not there; files are not compared",
+                             "Correct `twin_project` in .app-context/profile.json"))
     return checks
 
 

@@ -217,6 +217,25 @@ class CliTests(unittest.TestCase):
             self.assertEqual(hooks["status"], "warn")
             self.assertIn("upgrade", hooks["fix"])
 
+    def test_doctor_names_files_that_belong_to_no_feature(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / "app"
+            for name in ("src/auth/a.ts", "src/auth/b.tsx", "lone.ts"):
+                (project / name).parent.mkdir(parents=True, exist_ok=True)
+                (project / name).write_text("export {};\n", encoding="utf-8")
+            (project / ".app-context").mkdir()
+            profile = {
+                "schema_version": 1, "app_id": "app", "display_name": "App", "twin_project": "../gone",
+                "features": [{"id": "auth", "triggers": ["src/auth/a.ts"], "references": ["a.md"]}],
+            }
+            (project / ".app-context" / "profile.json").write_text(json.dumps(profile), encoding="utf-8")
+            checks = {c["check"]: c for c in installer.run_doctor(Path(directory), PACKAGE_ROOT, project)["checks"]}
+            self.assertEqual(
+                checks["Features"]["detail"],
+                "2 of 3 source files belong to no feature: lone.ts, src/auth/b.tsx (closest feature: auth)",
+            )
+            self.assertEqual(checks["Twin project"]["status"], "warn")
+
 
 class ProjectRemovalTests(unittest.TestCase):
     def test_uninstall_project_removes_only_context_guardian_material(self) -> None:

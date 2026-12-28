@@ -335,6 +335,10 @@ def validate_profile(profile: dict[str, Any]) -> None:
         for flag in ("preflight",):
             if flag in hooks and not isinstance(hooks[flag], bool):
                 raise ProfileError(f"hooks.{flag} must be a boolean")
+    if "twin_project" in profile:
+        # Only a folder next to this one: a profile must not point the engine at any other place.
+        if not re.fullmatch(r"\.\./(?!\.{1,2}$)[^/\\]+", require_string(profile["twin_project"], "twin_project")):
+            raise ProfileError('twin_project must name a folder next to this one, for example "../android"')
     if "map" in profile:
         map_options = profile["map"]
         if not isinstance(map_options, dict):
@@ -416,6 +420,14 @@ def _git_changed_paths(project: Path, *revisions: str) -> list[str]:
     detection is off because it reports only the new name of a moved file.
     """
     return _git_lines(project, ["diff", "--name-only", "--no-renames", "--relative", "-z", *revisions])
+
+
+def _committed_files(project: Path, commit: str) -> dict[str, str] | None:
+    """Path -> git object id of every file in a commit; None when it cannot be read."""
+    if commit.startswith("-") or not re.match(r"^[\w./@^~{}:+-]+$", commit):
+        return None
+    entries = git_output(project, ["ls-tree", "-r", "-z", commit])
+    return {path: details.split()[2] for details, _tab, path in (e.partition("\t") for e in entries)} or None
 
 
 @functools.lru_cache(maxsize=8)
@@ -3523,11 +3535,60 @@ def detect_cross_platform_twins(all_files: list[str]) -> list[dict[str, Any]]:
     return sorted(twins, key=lambda t: t["id"])
 
 
+def _is_same_as_before(data: bytes, path: str, committed: dict[str, str], baseline: dict[str, Any]) -> bool:
+    """Whether `data` is what `path` held when the change began."""
+    recorded = {**(baseline.get("untracked_hashes") or {}), **(baseline.get("dirty_hashes") or {})}
+    if path in recorded:
+        return recorded[path] == hashlib.sha256(data).hexdigest()
+    object_id = committed.get(path, "")
+    algorithm = hashlib.sha256 if len(object_id) == 64 else hashlib.sha1
+    return object_id == algorithm(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def compare_twin_project(
+    project: Path, changed_files: list[str], profile: dict[str, Any], baseline: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Files that were the same in the twin project and were changed only here.
+
+    The two applications of one product often live in two repositories that share
+    most files. A file counts as shared when the twin still has what this project
+    had before the change, so nothing has to be listed, and a file that differs
+    on purpose never comes up. The twin is only read.
+    """
+    name = profile["twin_project"]
+    twin = project.parent / PurePosixPath(name).name
+    if twin.is_symlink() or not twin.is_dir():
+        return {"path": name, "status": "not-found", "changed_only_here": []}
+    baseline = baseline or {"commit": "HEAD"}
+    committed = _committed_files(project, baseline.get("commit") or "HEAD") or {}
+    only_here: list[str] = []
+    for path in changed_files:
+        if any(path_matches(path, pattern) for pattern in profile.get("intentional_differences", [])):
+            continue
+        counterpart = twin / path
+        try:
+            if (
+                not _safe_repository_path(twin, path) or not counterpart.is_file()
+                or counterpart.stat().st_size > BASELINE_HASH_FILE_BYTES
+            ):
+                continue
+            data = counterpart.read_bytes()
+        except OSError:
+            continue
+        if (
+            _is_same_as_before(data, path, committed, baseline)
+            and _sha256_file(project / path) != hashlib.sha256(data).hexdigest()
+        ):
+            only_here.append(path)
+    return {"path": name, "status": "compared", "changed_only_here": only_here}
+
+
 def analyze_twin_synchronization(
     project: Path,
     changed_files: list[str],
     profile: dict[str, Any] | None = None,
     all_repo_files: list[str] | None = None,
+    baseline: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     project = project.expanduser().resolve()
     if all_repo_files is None:
@@ -3574,8 +3635,27 @@ def analyze_twin_synchronization(
                     }
                 )
 
+    compared = None
+    if profile and "twin_project" in profile:
+        compared = compare_twin_project(project, sorted(changed_set), profile, baseline)
+        only_here = compared.pop("changed_only_here")
+        if only_here:
+            name = compared["path"]
+            unsynchronized.append(
+                {
+                    "id": f"twin-project:{name}",
+                    "kind": "twin-project",
+                    "members": [{"platform": project.name, "path": "."}, {"platform": PurePosixPath(name).name, "path": name}],
+                    "touched": only_here[:REPORT_PATH_LIMIT],
+                    "untouched": [f"{name}/{path}" for path in only_here[:REPORT_PATH_LIMIT]],
+                    "message": f"{len(only_here)} file(s) that were the same in {name} changed only here: "
+                               f"{', '.join(only_here[:ISSUE_LIST_LIMIT])}{_more(len(only_here))}",
+                }
+            )
+
     return {
         "status": "ok",
+        **({"twin_project": compared} if compared else {}),
         "total_twins_count": len(twins),
         "active_twins_count": len(synchronized) + len(unsynchronized) + len(intentional),
         "synchronized_count": len(synchronized),
@@ -4266,6 +4346,76 @@ def feature_coverage(all_files: list[str], profile: dict[str, Any]) -> dict[str,
     return coverage
 
 
+def files_without_feature(
+    all_files: list[str], profile: dict[str, Any], map_data: dict[str, Any] | None = None
+) -> dict[str, str | None]:
+    """Source files no trigger matches, each with the feature it most likely belongs to.
+
+    The files around it decide when they all belong to one feature. In a folder
+    shared by several (`src/screens`) the features it exchanges imports with decide.
+    """
+    owners = {
+        path: [f["id"] for f in profile["features"] if any(path_matches(path, p) for p in f["triggers"])]
+        for path in source_files(all_files)
+    }
+    in_folder: dict[str, dict[str, int]] = {}
+    for path, features in owners.items():
+        for folder in PurePosixPath(path).parents:
+            for feature in features if folder.name else []:
+                counts = in_folder.setdefault(folder.as_posix(), {})
+                counts[feature] = counts.get(feature, 0) + 1
+    found: dict[str, str | None] = {path: None for path, features in owners.items() if not features}
+    linked: dict[str, dict[str, int]] = {path: {} for path in found}
+    for edge in (map_data or {}).get("edges", []):
+        if edge.get("kind") == "imports" and edge.get("resolved"):
+            ends = (edge["path"], edge["to"].split(":", 1)[1])
+            for path, other in (ends, ends[::-1]):
+                for feature in owners.get(other, []) if path in linked else []:
+                    linked[path][feature] = linked[path].get(feature, 0) + 1
+    for path in found:
+        folders = (folder.as_posix() for folder in PurePosixPath(path).parents)
+        near = next((in_folder[folder] for folder in folders if folder in in_folder), {})
+        if len(near) != 1:
+            near = linked[path] or near
+        found[path] = max(sorted(near), key=lambda feature: near[feature]) if near else None
+    return found
+
+
+def describe_files_without_feature(found: dict[str, str | None]) -> str:
+    return ", ".join(
+        path + (f" (closest feature: {feature})" if feature else "")
+        for path, feature in list(found.items())[:ISSUE_LIST_LIMIT]
+    ) + _more(len(found))
+
+
+def _new_files_without_feature(
+    project: Path, delta_files: list[str], profile: dict[str, Any],
+    map_data: dict[str, Any] | None, baseline: dict[str, Any] | None,
+) -> dict[str, str | None]:
+    """The files this change added that no feature will ever notice.
+
+    Files that were already there are left to `doctor`: naming them at every
+    edit would say the same thing for weeks.
+    """
+    patterns = [pattern for feature in profile["features"] for pattern in feature["triggers"]]
+    unmapped = {
+        path for path in source_files(delta_files)
+        if not any(path_matches(path, pattern) for pattern in patterns)
+        and ".config." not in path and not path.endswith(".d.ts") and (project / path).is_file()
+    }
+    if not unmapped:
+        return {}
+    commit = baseline.get("commit") if baseline else "HEAD"
+    committed = _committed_files(project, commit) if commit else {}
+    if committed is None:
+        return {}
+    known = {*committed, *(baseline or {}).get("untracked", []), *(baseline or {}).get("dirty_tracked", [])}
+    if not unmapped - known:
+        return {}
+    found = files_without_feature(repository_files(project)[0], profile, map_data)
+    return {path: feature for path, feature in found.items() if path in unmapped - known}
+
+
 def _coverage_notes(all_files: list[str], coverage: dict[str, Any]) -> list[str]:
     total, mapped = coverage["source_files"], coverage["in_a_feature"]
     if not total:
@@ -4740,6 +4890,7 @@ def compact_report(
     validation_level: str = "quick",
     carryover: dict[str, Any] | None = None,
     freshness: dict[str, Any] | None = None,
+    baseline: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     features_by_id = {f["id"]: f for f in profile.get("features", [])}
     selected_by_id: dict[str, dict[str, Any]] = {}
@@ -4951,7 +5102,7 @@ def compact_report(
         report["impacted_symbols"] = impacted_symbol_names[:IMPACT_REPORT_LIMIT]
         report["impacted_symbols_truncated"] = len(impacted_symbol_names) > IMPACT_REPORT_LIMIT
 
-    twin_analysis = analyze_twin_synchronization(project, files, profile)
+    twin_analysis = analyze_twin_synchronization(project, files, profile, baseline=baseline)
     report["twin_analysis"] = twin_analysis
     if twin_analysis["unsynchronized_count"] > 0:
         report["unsynchronized_twins"] = twin_analysis["unsynchronized_twins"]
@@ -5334,6 +5485,7 @@ def evaluate_issues(
     carryover: dict[str, Any] | None = None,
     context_changes: list[dict[str, str]] | None = None,
     freshness: dict[str, Any] | None = None,
+    baseline: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
     """Judge a set of changed files. The single source of truth for findings.
 
@@ -5344,7 +5496,8 @@ def evaluate_issues(
 
     `map_data` and its `freshness` save work the caller has already done. `carryover` is what
     this change removed from the map (see `previous_map_slice`) and
-    `context_changes` the profile, rules and notes it edited.
+    `context_changes` the profile, rules and notes it edited. `baseline` is the
+    state the change began from; without one it is the last commit.
     """
 
     profile = None
@@ -5378,6 +5531,7 @@ def evaluate_issues(
             validation_level=validation_level,
             carryover=carryover,
             freshness=freshness,
+            baseline=baseline,
         )
 
     issues: list[dict[str, Any]] = []
@@ -5469,6 +5623,22 @@ def evaluate_issues(
             }
         )
 
+    unnoticed = _new_files_without_feature(project, delta_files, profile, map_data, baseline) if profile else {}
+    unmapped_change = next((issue for issue in issues if issue["code"] == "unmapped-change"), None)
+    if unnoticed and unmapped_change:  # one warning about the same files is enough
+        unmapped_change["action"] += f" New files: {describe_files_without_feature(unnoticed)}."
+    elif unnoticed:
+        issues.append(
+            {
+                "code": "new-file-without-feature",
+                "severity": "warning",
+                "message": f"New source files that belong to no feature: {describe_files_without_feature(unnoticed)}",
+                "paths": list(unnoticed)[:REPORT_PATH_LIMIT],
+                "action": "Ask the user whether to add them to the triggers of the closest feature, or of a new one, "
+                          "in .app-context/profile.json; until then no note is selected when they change.",
+            }
+        )
+
     broken = (carryover or {}).get("broken_imports", [])
     if broken:
         issues.append(
@@ -5554,6 +5724,7 @@ def finish_run(
     issues, coverage_gaps, report = evaluate_issues(
         project, delta_files, map_path=map_path, validation_level=validation_level,
         map_data=after, carryover=carryover, context_changes=context_changes, freshness=freshness,
+        baseline=record["baseline"],
     )
     if unverified:
         coverage_gaps.append({"code": "changes-unknown", "reason": unverified})
@@ -6419,6 +6590,7 @@ def main(argv: list[str] | None = None) -> int:
                 map_status=map_status,
                 depth=args.depth,
                 validation_level=getattr(args, "validation_level", "quick"),
+                baseline={"commit": args.base} if args.base else None,
             )
             context_changes = uncommitted_context_files(project, args.base)
             if context_changes:

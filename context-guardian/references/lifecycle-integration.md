@@ -179,11 +179,17 @@ changed files (deleted or moved files, removed functions, and the links from fil
 not change) is kept for the evaluation and, while the run is open, in its record as
 `impact_carryover`.
 
-Two warnings follow from this and from the baseline:
+These warnings follow from this and from the baseline:
 
-- `broken-import`: a local import lost its target. Before it is reported the directory is
-  checked, because bundlers resolve more than the map does (platform files, `.js` written
-  for `.ts`, scaled images).
+- `broken-import`: an import of a project file lost its target, also when it was written as
+  `@/services/pay` or `from src.pay import core`. Before it is reported the directory is
+  checked, because bundlers resolve more than the map does (scaled images, git-ignored
+  output).
+- `new-file-without-feature`: a source file added by this task matches no feature trigger. The
+  warning names the closest feature. It comes only while the file is new; `doctor` lists every
+  file that belongs to no feature.
+- `unsynchronized-platform-twin`: one side of a platform pair changed. With `twin_project` in
+  the profile this includes files shared with the application in the folder next to this one.
 - `context-files-changed`: the profile or a rule changed, or any curated file was deleted. An
   edited feature note is only mentioned in the note above, since keeping it up to date is
   part of ordinary work. New files are not reported.

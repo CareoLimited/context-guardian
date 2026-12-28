@@ -2663,6 +2663,113 @@ class ImportResolutionTests(unittest.TestCase):
             self.assertEqual(gaps, [])
 
 
+class NewFileTests(unittest.TestCase):
+    def test_new_file_outside_every_feature_is_reported_with_the_closest_one(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            _write(project, {"src/screens/Old.ts": "export const old = 1;\n"})
+            _git(project, "add", "-A")
+            _git(project, "commit", "-q", "-m", "screens")
+            run_id = context_guard.begin_run(project)["run_id"]
+            _write(project, {
+                "src/screens/Old.ts": "export const old = 2;\n",
+                "src/screens/Card.ts": 'import { saveCard } from "../checkout/pay";\nsaveCard();\n',
+                "src/checkout/pay.ts": "export function saveCard() { return 1; }\n",
+                "src/checkout/new.ts": "export const x = 1;\n",
+                "metro.config.js": "module.exports = {};\n",
+            })
+            for _ in range(2):
+                finish = context_guard.finish_run(project, run_id)
+                self.assertEqual(_codes(finish), ["new-file-without-feature"])
+                self.assertEqual(finish["issues"][0]["paths"], ["src/screens/Card.ts"])
+                self.assertIn("src/screens/Card.ts (closest feature: checkout)", finish["issues"][0]["message"])
+            run_id = context_guard.begin_run(project)["run_id"]
+            _write(project, {"src/screens/Card.ts": "export {};\n", "src/checkout/new.ts": "export const x = 2;\n"})
+            self.assertEqual(_codes(context_guard.finish_run(project, run_id)), [])  # said once, when it was new
+
+            run_id = context_guard.begin_run(project)["run_id"]
+            _write(project, {"src/checkout/deep/x.ts": "export {};\n", "src/lone.ts": "export {};\n"})
+            profile = _shop_profile()
+            profile["features"] = [{**profile["features"][0], "triggers": ["src/checkout/pay.ts"]}]
+            _write(project, {".app-context/profile.json": json.dumps(profile)})
+            issues = {issue["code"]: issue for issue in context_guard.finish_run(project, run_id)["issues"]}
+            self.assertNotIn("new-file-without-feature", issues)
+            self.assertIn("src/checkout/deep/x.ts (closest feature: checkout)", issues["unmapped-change"]["action"])
+
+    def test_closest_feature_by_folder_then_by_imports(self) -> None:
+        profile = {"features": [
+            {"id": "auth", "triggers": ["src/auth/*.ts", "src/screens/Login.ts", "src/screens/Join.ts"]},
+            {"id": "pay", "triggers": ["src/pay/**", "src/screens/Pay.ts"]},
+        ]}
+        files = ["src/auth/a.ts", "src/auth/deep/b.tsx", "src/pay/p.ts", "src/screens/Login.ts", "src/screens/Join.ts",
+                 "src/screens/Pay.ts", "src/screens/Receipt.ts", "src/screens/Help.ts", "tool.ts"]
+        data = {"edges": [{"kind": "imports", "resolved": True, "path": "src/screens/Receipt.ts", "to": "file:src/pay/p.ts"}]}
+        self.assertEqual(context_guard.files_without_feature(files, profile, data), {
+            "src/auth/deep/b.tsx": "auth", "src/screens/Receipt.ts": "pay", "src/screens/Help.ts": "auth", "tool.ts": None,
+        })
+
+
+class TwinProjectTests(unittest.TestCase):
+    """Two repositories next to each other that share most of their files."""
+
+    def _pair(self, directory: str) -> tuple[Path, Path]:
+        root = Path(directory).resolve()
+        for name, other in (("ios", "android"), ("android", "ios")):
+            (root / name).mkdir()
+            project = _shop(str(root / name))
+            profile = {**_shop_profile(), "twin_project": f"../{other}"}
+            _write(project, {".app-context/profile.json": json.dumps(profile), "src/checkout/store.ts": f"// {name}\n"})
+            _git(project, "add", "-A")
+            _git(project, "commit", "-q", "-m", "twin")
+        return root / "ios", root / "android"
+
+    def test_file_changed_on_one_side_only_is_reported(self) -> None:
+        changed = {"src/checkout/pay.ts": "export function saveCard() { return 1; }\n", "src/checkout/store.ts": "// new\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            ios, android = self._pair(directory)
+            run_id = context_guard.begin_run(ios)["run_id"]
+            _write(ios, changed)
+            finish = context_guard.finish_run(ios, run_id)
+            self.assertEqual(_codes(finish), ["unsynchronized-platform-twin"])
+            self.assertEqual(finish["issues"][0]["paths"], ["src/checkout/pay.ts", "../android/src/checkout/pay.ts"])
+            self.assertEqual(context_guard.changed_files(android, None), [])
+
+            _git(ios, "commit", "-q", "-am", "committed during the task")
+            self.assertEqual(_codes(context_guard.finish_run(ios, run_id)), ["unsynchronized-platform-twin"])
+            _write(android, {"src/checkout/pay.ts": "export function saveCard() { return 2; }\n"})
+            self.assertEqual(_codes(context_guard.finish_run(ios, run_id)), [])
+
+    def test_what_counts_is_the_content_when_the_task_began(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            ios, android = self._pair(directory)
+            shared = {"src/checkout/pay.ts": "export function saveCard() { return 1; }\n", "src/checkout/new.ts": "export {};\n"}
+            _write(ios, shared)
+            _write(android, shared)  # both edited, nothing committed
+            run_id = context_guard.begin_run(ios)["run_id"]
+            _write(ios, {path: text + "// more\n" for path, text in shared.items()})
+            self.assertEqual(
+                context_guard.finish_run(ios, run_id)["issues"][0]["paths"][:2],
+                ["src/checkout/new.ts", "src/checkout/pay.ts"],
+            )
+
+    def test_missing_twin_and_intentional_differences_are_quiet(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            ios, android = self._pair(directory)
+            _write(ios, {"src/checkout/pay.ts": "export {};\n"})
+            profile = {**context_guard.load_profile(ios), "intentional_differences": ["src/checkout/**"]}
+            result = context_guard.analyze_twin_synchronization(ios, ["src/checkout/pay.ts"], profile)
+            self.assertEqual(result["unsynchronized_count"], 0)
+            android.rename(android.with_name("elsewhere"))
+            result = context_guard.analyze_twin_synchronization(ios, ["src/checkout/pay.ts"], context_guard.load_profile(ios))
+            self.assertEqual((result["unsynchronized_count"], result["twin_project"]["status"]), (0, "not-found"))
+
+    def test_only_a_folder_next_to_the_project_is_accepted(self) -> None:
+        for name in ("../..", "../.", "../a/b", "/etc", "..", "android", "../a/../../b", ""):
+            with self.assertRaises(context_guard.ProfileError, msg=name):
+                context_guard.validate_profile({**_shop_profile(), "twin_project": name})
+        context_guard.validate_profile({**_shop_profile(), "twin_project": "../shop.android"})
+
+
 class RemovedCodeTests(unittest.TestCase):
     def test_deleted_file_reports_its_users_and_the_broken_import(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
