@@ -268,7 +268,8 @@ Commands are classified into three deterministic safety tiers:
   `--fix=true`, `-u` or `--basetemp` passed to a script. When the project is known, package.json is read
   too: the script, its `pre` and `post` scripts and the scripts it calls must not contain a
   command known to write files, delete, deploy, publish or push. In a script an option that is
-  merely not listed does not count, one known to write does. Programs are also recognised
+  merely not listed does not count, one known to write does, and so does `$IFS` or a brace expansion
+  that can form an option (`{.,--fix}`). Programs are also recognised
   behind `yarn`, `pnpm exec`, `npx`, `sh -c`, `( )`, `{ }`, `if` and wrappers such as
   `cross-env` or `timeout`. Not seen: what a started program or file does
   (`node scripts/x.js`, `bash x.sh`, `node -e "..."`, a Makefile target), tasks of `turbo`, `nx` and

@@ -3436,6 +3436,10 @@ class CheckerOptionTests(unittest.TestCase):
             "npm test --workspace x",
             "npm test -w x",
             "npm test -ws",
+            "npm test --ws",
+            "'CI=./x' pytest",
+            "\"CI=./x\" pytest",
+            "TZ='a b' 'CI=./x' pytest",
             "npm test --workspaces",
             "npm test --worksp=x",
             "npm run lint -w x -- --quiet",
@@ -3472,6 +3476,7 @@ class CheckerOptionTests(unittest.TestCase):
             "NODE_OPTIONS=--max-old-space-size=4096 jest",
             "CI=1 FORCE_COLOR=0 TZ=UTC EXPO_PUBLIC_API=x npm test",
             "PYTHONPATH=src pytest",
+            "TZ='a b' CI=\"1\" LANG=C'.'UTF-8 pytest",
             "RUSTFLAGS='-D warnings' cargo test",
             "NODE_OPTIONS='--max-old-space-size=4096 --no-warnings' jest",
             "npm test -- --workspace=x",
@@ -3654,7 +3659,14 @@ class HiddenShellTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             for script, tier in (("jest # '\nrimraf src #'", "requires-approval"), ("jest -t 'a\nb'", "requires-approval"),
                                  ("jest # all of them", "safe"), ("jest > /dev/null 2>&1", "safe"),
-                                 ("jest > /dev/null/../src", "requires-approval")):
+                                 ("jest > /dev/null/../src", "requires-approval"),
+                                 ("eslint .$IFS--fix", "requires-approval"), ("eslint {.,--fix}", "requires-approval"),
+                                 ("jest {,x}--outputFile=src/a.js", "requires-approval"),
+                                 ("eslint --{quiet,fix} .", "requires-approval"),
+                                 ("sh -c 'eslint {.,--fix}'", "requires-approval"),
+                                 # Ordinary in a script.
+                                 ("eslint {src,test}/**/*.{ts,tsx} --ext={.ts,.tsx}", "safe"),
+                                 ("jest $JEST_ARGS a-{b,c}", "safe"), ("jest -t '{a,--fix} $IFS'", "safe")):
                 _write(Path(directory), {"package.json": json.dumps({"scripts": {"test": script}})})
                 with self.subTest(script=script):
                     self.assertEqual(context_guard.command_safety("npm test", None, Path(directory))["tier"], tier)
@@ -3669,9 +3681,15 @@ class SilentGitTests(unittest.TestCase):
         self.assertLess(context_guard.GIT_TIMEOUT_SECONDS * 3, context_guard.CLAUDE_HOOK_TIMEOUT_SECONDS)
         if os.name == "nt":
             self.skipTest("needs a shell script in place of git")
+        for with_map in (True, False):
+            with self.subTest(with_map=with_map):
+                self._finish_with_silent_git(with_map)
+
+    def _finish_with_silent_git(self, with_map: bool) -> None:
         with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as programs:
             project = _shop(directory)
-            (project / context_guard.MAP_RELATIVE_PATH).unlink()
+            if not with_map:
+                (project / context_guard.MAP_RELATIVE_PATH).unlink()
             run_id = context_guard.begin_run(project)["run_id"]
             _write(project, {"src/checkout/pay.ts": "b\n"})
             silent = Path(programs) / "git"
@@ -3688,6 +3706,56 @@ class SilentGitTests(unittest.TestCase):
             self.assertIn("did not answer", finish["unverified"])
             with mock.patch.object(context_guard, "GIT_PAUSE_SECONDS", 0):
                 self.assertEqual(context_guard.finish_run(project, run_id)["decision"], "allow")
+
+
+    def test_git_that_falls_silent_at_the_end_leaves_a_gap(self) -> None:
+        real = context_guard._run_git
+        for silent_for in ("ls-tree", "ls-files"):
+            with self.subTest(silent_for=silent_for), tempfile.TemporaryDirectory() as directory:
+                project = _shop(directory)
+                run_id = context_guard.begin_run(project)["run_id"]
+                _write(project, {"src/checkout/pay.ts": "export function saveCard() { return 1; }\n",
+                                 "src/new.ts": "export const a = 1;\n"})
+                refresh = context_guard._refresh_map
+                changes_are_known = False
+
+                def refresh_map(*args):  # type: ignore[no-untyped-def]
+                    nonlocal changes_are_known
+                    result = refresh(*args)
+                    changes_are_known = True
+                    return result
+
+                def run_git(project, args, **options):  # type: ignore[no-untyped-def]
+                    if changes_are_known and args[0] == silent_for:
+                        raise context_guard.GitTimeout("git did not answer")
+                    return real(project, args, **options)
+
+                with mock.patch.object(context_guard, "_refresh_map", refresh_map), \
+                        mock.patch.object(context_guard, "_run_git", run_git):
+                    finish = context_guard.finish_run(project, run_id)
+                self.assertEqual(finish["coverage_gaps"],
+                                 [{"code": "new-files-and-twins-unknown", "reason": "git did not answer"}])
+
+    def test_git_that_falls_silent_during_the_map_refresh_still_gets_a_result(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            run_id = context_guard.begin_run(project)["run_id"]
+            _write(project, {"src/checkout/pay.ts": "export function saveCard() { return 1; }\n"})
+            with mock.patch.object(context_guard, "_git_file_inventory",
+                                   side_effect=context_guard.MapError("git did not answer")):
+                finish = context_guard.finish_run(project, run_id)
+            self.assertEqual((finish["decision"], _codes(finish)), ("report", ["map-refresh-failed"]))
+            self.assertEqual(finish["untouched_features"], ["profile"])
+
+    def test_a_twin_that_cannot_be_compared_is_said(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "ios").mkdir()
+            (Path(directory) / "android").mkdir()
+            project = _shop(str(Path(directory) / "ios"))
+            profile = {**_shop_profile(), "twin_project": "../android"}
+            with mock.patch.object(context_guard, "_git_lines", side_effect=context_guard.GitTimeout("git did not answer")):
+                compared = context_guard.compare_twin_project(project, ["src/checkout/pay.ts"], profile, None)
+            self.assertEqual((compared["status"], compared["reason"]), ("unknown", "git did not answer"))
 
 
 class ImportIndexTests(unittest.TestCase):
@@ -3710,6 +3778,10 @@ class ImportIndexTests(unittest.TestCase):
             self.assertLessEqual(Counted.reads, 2)
 
     def test_the_index_finds_what_the_whole_list_does(self) -> None:
+        self.assertEqual(
+            context_guard.resolve_import_targets("m.py", "pay.__init__", "python", {"a/src/pay/__init__.py"}),
+            ["a/src/pay/__init__.py"],
+        )
         files = {"a/src/pay/core.py", "a/src/pay/__init__.py", "b/pay.py", "one/x.py", "two/x.py"}
         for specifier, expected in (("src.pay.core", ["a/src/pay/core.py"]), ("src.pay", ["a/src/pay/__init__.py"]),
                                     ("x", []), ("b.pay", ["b/pay.py"]), ("core", ["a/src/pay/core.py"]), ("gone", [])):
@@ -4191,6 +4263,17 @@ class CommandLineTests(unittest.TestCase):
             failed = _cli(project, "finish", "--text", "--run", "run-none")
             self.assertEqual((failed.returncode, failed.stdout), (2, ""))
             self.assertTrue(failed.stderr.startswith("Error: "))
+
+    def test_readable_text_names_notes_outside_the_project(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            profile = _shop_profile()
+            profile["features"][0]["references"].append("../shared/checkout.md")
+            _write(project, {".app-context/profile.json": json.dumps(profile),
+                             "src/checkout/pay.ts": "export function saveCard() { return 1; }\n"})
+            for command in (("inspect",), ("preflight-intent", "--intent", "checkout total")):
+                text = _cli(project, *command, "--text").stdout
+                self.assertRegex(text, r"Outside the project[^\n]*\n  \.\./shared/checkout\.md", command)
 
     def test_every_command_has_readable_text(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -58,7 +58,7 @@ Each feature requires:
 
 Paths in `references`, `invariants` and `global_invariants` belong inside the project. A path
 that starts with `../`, `/`, `~`, `$` or a drive letter, or a file that is a link out of the
-project, is left out of `read` and listed in `read_outside_project`; `upgrade` names the paths.
+project, is left out of `read` and listed in `read_outside_project`; `upgrade` and `doctor` name the paths.
 
 Optional feature fields:
 

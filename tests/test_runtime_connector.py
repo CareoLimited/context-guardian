@@ -753,6 +753,36 @@ class WorkspaceTests(unittest.TestCase):
                 json.dumps({"projects": ["../other", str(workspace.parent / "other"), ".", 3, "ios"]}), encoding="utf-8")
             self.assertEqual(guard.workspace_projects(workspace), [workspace / "ios"])
 
+    @unittest.skipIf(os.name == "nt", "needs a shell script in place of git")
+    def test_silent_git_in_many_applications_shares_one_time_limit(self) -> None:
+        guard = _load_engine()
+        self.assertLess(guard.GIT_HOOK_SECONDS + 10, guard.CLAUDE_HOOK_TIMEOUT_SECONDS)
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory).resolve() / "product"
+            for name in "abcde":
+                _shop(workspace / name)
+            guard.bootstrap_workspace(workspace)
+            _hook(workspace, "claude-code", "UserPromptSubmit")
+            programs = Path(directory) / "programs"
+            programs.mkdir()
+            (programs / "git").write_text("#!/bin/sh\nexec /bin/sleep 30\n", encoding="utf-8")
+            (programs / "git").chmod(0o755)
+            script = (
+                f"import sys; sys.path.insert(0, {str(MODULE_PATH.parent)!r}); import runtime_connector as r; "
+                "r.context_guard.GIT_TIMEOUT_SECONDS = 1.0; r.context_guard.GIT_HOOK_SECONDS = 1.5; "
+                "sys.exit(r.main(['--runtime', 'claude-code', '--event', 'Stop']))"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", script], input=json.dumps({"session_id": "s"}), check=True, stdout=subprocess.PIPE,
+                text=True, cwd=str(workspace),
+                env={**_shaped_env(), "CLAUDE_PROJECT_DIR": str(workspace), "PATH": str(programs)},
+            )
+            answer = json.loads(proc.stdout)
+            self.assertNotIn("decision", answer)  # the agent cannot repair git
+            self.assertEqual(answer["systemMessage"].count("not checked"), 5)
+            # Five times one second without the common limit.
+            self.assertEqual(answer["systemMessage"].count("time of this hook was used up"), 4)
+
     def test_home_folder_and_everything_above_it_are_refused(self) -> None:
         guard = _load_engine()
         with tempfile.TemporaryDirectory() as directory:

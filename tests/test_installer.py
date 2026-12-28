@@ -213,6 +213,26 @@ class CliTests(unittest.TestCase):
                 self.assertIn("home folder", proc.stdout + proc.stderr)
                 self.assertEqual(os.listdir(home), [])
 
+    def test_doctor_names_notes_outside_the_project(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve() / "app"
+            (project / "src/auth").mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            (project / "src/auth/login.ts").write_text("export const a = 1;\n", encoding="utf-8")
+            context_guard.bootstrap_project(project)
+
+            def notes() -> list:
+                checks = installer.run_doctor(Path(directory), context_guard.PACKAGE_ROOT, project)["checks"]
+                return [c["detail"] for c in checks if c["status"] == "warn" and "outside the project" in c["detail"]]
+
+            self.assertEqual(notes(), [])
+            path = project / context_guard.PROFILE_RELATIVE_PATH
+            profile = json.loads(path.read_text(encoding="utf-8"))
+            profile["global_invariants"].append("../shared/rules.md")
+            path.write_text(json.dumps(profile), encoding="utf-8")
+            self.assertEqual(len(notes()), 1)
+            self.assertIn("../shared/rules.md", notes()[0])
+
     def test_line_endings_of_shared_files_stay_as_they_are(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory).resolve()

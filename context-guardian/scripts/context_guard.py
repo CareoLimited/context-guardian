@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import hashlib
 import fnmatch
 import functools
@@ -21,7 +22,7 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, NamedTuple
+from typing import Any, Iterator, NamedTuple
 
 
 PROFILE_RELATIVE_PATH = Path(".app-context/profile.json")
@@ -264,6 +265,14 @@ def _leads_outside(path: str) -> bool:
     return normalized in ("..", "~") or bool(re.match(r"(\.\./|/|~[^/]*/|\$|[A-Za-z]:)", normalized))
 
 
+def referenced_files(profile: dict[str, Any]) -> set[str]:
+    """Every rule and note the profile names."""
+    named = set(profile.get("global_invariants", []))
+    for feature in profile.get("features", []):
+        named.update(feature.get("references", []), feature.get("invariants", []))
+    return named
+
+
 def split_by_location(project: Path, references: set[str]) -> tuple[list[str], list[str]]:
     """References that stay in the project, and those that leave it, by their text or through a symlink.
 
@@ -380,23 +389,46 @@ def load_profile(project: Path) -> dict[str, Any]:
     return value
 
 
-# The runtime ends a hook after CLAUDE_HOOK_TIMEOUT_SECONDS, and then nobody is told
-# anything. One silent call has to leave time to say so, for several applications too:
-# after it the project is not asked again for a while.
+# One call may take GIT_TIMEOUT_SECONDS; a project that stayed silent is not asked again
+# for GIT_PAUSE_SECONDS. A hook of a folder with several applications adds these up, and the
+# runtime ends it after CLAUDE_HOOK_TIMEOUT_SECONDS without telling anyone. So all git calls
+# of one hook together get GIT_HOOK_SECONDS, which leaves time to report.
 GIT_TIMEOUT_SECONDS = 15.0
 GIT_PAUSE_SECONDS = 30.0
+GIT_HOOK_SECONDS = 40.0
 _git_silent_since: dict[str, float] = {}
+_git_seconds_left: float | None = None  # None: no common limit
+
+
+@contextlib.contextmanager
+def git_time_limit(seconds: float) -> Iterator[None]:
+    """Give all git calls made inside this many seconds together."""
+    global _git_seconds_left
+    outer, _git_seconds_left = _git_seconds_left, seconds
+    try:
+        yield
+    finally:
+        _git_seconds_left = outer
 
 
 def _run_git(project: Path, args: list[str], **options: Any) -> subprocess.CompletedProcess[Any]:
+    global _git_seconds_left
     timed_out = f"git did not answer within {GIT_TIMEOUT_SECONDS:g} seconds"
     silent_since = _git_silent_since.get(str(project))
     if silent_since is not None and time.monotonic() - silent_since < GIT_PAUSE_SECONDS:
         raise GitTimeout(timed_out)
+    seconds = GIT_TIMEOUT_SECONDS
+    if _git_seconds_left is not None and _git_seconds_left < seconds:
+        seconds = _git_seconds_left
+        timed_out = "git took too long to answer, so the time of this hook was used up"
+        if seconds <= 0:
+            _git_silent_since[str(project)] = time.monotonic()
+            raise GitTimeout(timed_out)
+    started = time.monotonic()
     try:
         process = subprocess.run(
             ["git", "-C", str(project), "-c", "core.quotePath=false", *args],
-            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=GIT_TIMEOUT_SECONDS, **options,
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=seconds, **options,
         )
     except subprocess.TimeoutExpired as exc:
         _git_silent_since[str(project)] = time.monotonic()
@@ -405,6 +437,9 @@ def _run_git(project: Path, args: list[str], **options: Any) -> subprocess.Compl
         raise GitError("git was not found. Install it, or add its folder to PATH, then run this again") from exc
     except OSError as exc:
         raise GitError(f"git could not be started: {exc}") from exc
+    finally:
+        if _git_seconds_left is not None:
+            _git_seconds_left -= time.monotonic() - started
     _git_silent_since.pop(str(project), None)
     return process
 
@@ -453,12 +488,14 @@ def _git_changed_paths(project: Path, *revisions: str) -> list[str]:
     return _git_lines(project, ["diff", "--name-only", "--no-renames", "--relative", "-z", *revisions])
 
 
-def _committed_files(project: Path, commit: str) -> dict[str, str] | None:
-    """Path -> git object id of every file in a commit; None when it cannot be read."""
+def _committed_files(project: Path, commit: str | None) -> dict[str, str]:
+    """Path -> git object id of every file in a commit, none without one. Raises GitError."""
+    if commit is None:
+        return {}
     if commit.startswith("-") or not re.match(r"^[\w./@^~{}:+-]+$", commit):
-        return None
-    entries = git_output(project, ["ls-tree", "-r", "-z", commit])
-    return {path: details.split()[2] for details, _tab, path in (e.partition("\t") for e in entries)} or None
+        raise GitError(f"not a commit: {commit!r}")
+    entries = _git_lines(project, ["ls-tree", "-r", "-z", commit])
+    return {path: details.split()[2] for details, _tab, path in (e.partition("\t") for e in entries)}
 
 
 PROTECTED_PARTS_VARIABLE = "CONTEXT_GUARD_PROTECTED_COMPONENT_SUBSTRINGS"
@@ -1221,8 +1258,9 @@ class ProjectFiles(set):  # type: ignore[type-arg]
                 folder, _, file_name = path.rpartition("/")
                 stem, _, suffix = file_name.rpartition(".")
                 if suffix in ("py", "kt", "java"):
-                    key = folder.rpartition("/")[2] if file_name == "__init__.py" else stem
-                    self._by_name.setdefault(key, []).append(path)
+                    self._by_name.setdefault(stem, []).append(path)
+                    if file_name == "__init__.py":  # `import shop` as well as `import shop.__init__`
+                        self._by_name.setdefault(folder.rpartition("/")[2], []).append(path)
         return self._by_name.get(name, [])
 
 
@@ -2531,6 +2569,10 @@ def _shell_text_reasons(text: str, scripts: dict[str, str], seen: set[str]) -> l
     for segment in segments:
         verdict = _pattern_verdict(segment) or _program_verdict(_segment_tokens(segment) or [], scripts, seen)
         reasons.extend(verdict["reasons"] if verdict else [])
+        # Other variables and braces are ordinary in a script; these are only there to make an option.
+        plain = _unquoted(segment)
+        if re.search(r"\$IFS", plain) or BRACE_OPTION.search(plain) or BRACE_BEFORE_OPTION.search(plain):
+            reasons.append("Expansion that can add options")
     return reasons
 
 
@@ -2892,6 +2934,12 @@ def _unquoted(segment: str) -> str:
     return "".join(result)
 
 
+# `{--fix,.}`, `{.,-}-fix`
+BRACE_OPTION = re.compile(r"\{([^}\s]*,)?-")
+# `{,x}--fix`, `--{fix,quiet}`; `--ext={.js,.ts}` only repeats a known option.
+BRACE_BEFORE_OPTION = re.compile(r"(^|\s)(\{\S*\}-|-[^=\s]*\{\S*(,|\.\.))")
+
+
 def _expansion_reason(segment: str, tokens: list[str]) -> str | None:
     """Text the shell replaces before the tool sees it, so its options are not known."""
     plain = _unquoted(segment)
@@ -2899,7 +2947,7 @@ def _expansion_reason(segment: str, tokens: list[str]) -> str | None:
         return "Shell variable whose value is not known"
     if re.search(r"[()]|<<", plain):  # `f () ...`, zsh's `*(e:...:)`, a here-document
         return "Shell syntax that is not read"
-    if re.search(r"\{([^}\s]*,)?-", plain) or re.search(r"(^|\s)(-\S*)?\{\S*(,|\.\.)", plain):
+    if BRACE_OPTION.search(plain) or re.search(r"(^|\s)(-\S*)?\{\S*(,|\.\.)", plain):
         return "Brace expansion that can add options"
     for word in plain.split():
         if not ENV_ASSIGNMENT.match(word):
@@ -2919,7 +2967,11 @@ def _unlisted_reason(segment: str, project: Path | None) -> str | None:
     except ValueError:
         return "Unreadable quoting"
     tokens = _segment_tokens(segment) or []
+    written = segment
     for assignment in words[:len(words) - len(tokens)]:
+        if not re.match(r"\s*[A-Za-z_]\w*=", written):  # `'CI=./x' pytest` starts the program `CI=./x`
+            return "Quoted program name that looks like a variable"
+        written = re.sub(r"""^\s*([^\s'"]|'[^']*'|"[^"]*")*""", "", written)
         name, value = assignment.split("=", 1)
         if not (HARMLESS_VALUES[name].fullmatch(value) if name in HARMLESS_VALUES else HARMLESS_VARIABLES.match(name)):
             return f"Variable not known to be harmless: {name}"
@@ -2929,8 +2981,8 @@ def _unlisted_reason(segment: str, project: Path | None) -> str | None:
     tool, args, runner = _checker(tokens)
     if tool == "npm":
         for name, _ in _given_options(tool, args[:args.index("--")] if "--" in args else args):
-            # `-w x`, `-ws`, `--workspaces`, and the shortened `--work`.
-            if name == "w" or (len(name) > 2 and "workspaces".startswith(name)):
+            # `-w x`, `-ws`, `--ws`, `--workspaces`, and the shortened `--work`.
+            if name in ("w", "ws") or (len(name) > 2 and "workspaces".startswith(name)):
                 return "Script of another package, which is not read"
     if runner is not None:
         other = [option for option in runner if option not in RUNNER_OPTIONS]
@@ -3689,7 +3741,10 @@ def compare_twin_project(
     if twin.is_symlink() or not twin.is_dir():
         return {"path": name, "status": "not-found", "changed_only_here": []}
     baseline = baseline or {"commit": "HEAD"}
-    committed = _committed_files(project, baseline.get("commit") or "HEAD") or {}
+    try:
+        committed = _committed_files(project, baseline.get("commit") or _head_commit(project))
+    except GitError as exc:
+        return {"path": name, "status": "unknown", "reason": str(exc), "changed_only_here": []}
     only_here: list[str] = []
     for path in changed_files:
         if any(path_matches(path, pattern) for pattern in profile.get("intentional_differences", [])):
@@ -3720,15 +3775,17 @@ def analyze_twin_synchronization(
     baseline: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     project = project.expanduser().resolve()
+    inventory_error: str | None = None
     if all_repo_files is None:
         # Keep the library API usable with synthetic paths supplied by callers and
         # tests; CLI usage still inventories the real repository.
-        all_repo_files = list(changed_files)
-        if project.is_dir():
+        if not project.is_dir():
+            all_repo_files = list(changed_files)
+        else:
             try:
                 all_repo_files, _ = repository_files(project)
-            except MapError:
-                pass  # git is silent; `finish` reports that itself
+            except MapError as exc:
+                all_repo_files, inventory_error = list(changed_files), str(exc)
 
     twins = detect_cross_platform_twins(all_repo_files)
     changed_set = {p.replace("\\", "/") for p in changed_files}
@@ -3787,6 +3844,7 @@ def analyze_twin_synchronization(
     return {
         "status": "ok",
         **({"twin_project": compared} if compared else {}),
+        **({"inventory_error": inventory_error} if inventory_error else {}),
         "total_twins_count": len(twins),
         "active_twins_count": len(synchronized) + len(unsynchronized) + len(intentional),
         "synchronized_count": len(synchronized),
@@ -4579,7 +4637,7 @@ def _new_files_without_feature(
     project: Path, delta_files: list[str], profile: dict[str, Any],
     map_data: dict[str, Any] | None, baseline: dict[str, Any] | None,
 ) -> dict[str, str | None]:
-    """The files this change added that no feature will ever notice.
+    """The files this change added that no feature will ever notice. Raises when git cannot tell.
 
     Files that were already there are left to `doctor`: naming them at every
     edit would say the same thing for weeks.
@@ -4592,17 +4650,11 @@ def _new_files_without_feature(
     }
     if not unmapped:
         return {}
-    commit = baseline.get("commit") if baseline else "HEAD"
-    committed = _committed_files(project, commit) if commit else {}
-    if committed is None:
-        return {}
+    committed = _committed_files(project, baseline.get("commit") if baseline else _head_commit(project))
     known = {*committed, *(baseline or {}).get("untracked", []), *(baseline or {}).get("dirty_tracked", [])}
     if not unmapped - known:
         return {}
-    try:
-        found = files_without_feature(repository_files(project)[0], profile, map_data)
-    except MapError:
-        return {}
+    found = files_without_feature(repository_files(project)[0], profile, map_data)
     return {path: feature for path, feature in found.items() if path in unmapped - known}
 
 
@@ -4879,11 +4931,7 @@ def upgrade_project(
             safety = command_safety(command, profile, project)
             if safety["tier"] != "safe":
                 findings.append({"code": f"command-{safety['tier']}", "command": command, "reasons": safety["reasons"]})
-        referenced = list(profile.get("global_invariants", []))
-        for feature in profile.get("features", []):
-            referenced.extend(feature.get("references", []))
-            referenced.extend(feature.get("invariants", []))
-        inside, outside = split_by_location(project, set(referenced))
+        inside, outside = split_by_location(project, referenced_files(profile))
         for ref in outside:
             findings.append({
                 "code": "reference-outside-project", "path": ref,
@@ -5833,7 +5881,10 @@ def evaluate_issues(
             pass
 
     if map_data is not None and freshness is None:
-        freshness = check_map_freshness(project, map_data)
+        try:
+            freshness = check_map_freshness(project, map_data)
+        except MapError as exc:  # git is silent; the map itself can still be used
+            freshness = {"status": "unverified", "is_fresh": False, "stale_reasons": [str(exc)]}
     report = None
     if profile:
         report = compact_report(
@@ -5938,7 +5989,13 @@ def evaluate_issues(
             }
         )
 
-    unnoticed = _new_files_without_feature(project, delta_files, profile, map_data, baseline) if profile else {}
+    not_checked: str | None = None
+    unnoticed: dict[str, str | None] = {}
+    if profile:
+        try:
+            unnoticed = _new_files_without_feature(project, delta_files, profile, map_data, baseline)
+        except (GitError, MapError) as exc:
+            not_checked = str(exc)
     unmapped_change = next((issue for issue in issues if issue["code"] == "unmapped-change"), None)
     if unnoticed and unmapped_change:  # one warning about the same files is enough
         unmapped_change["action"] += f" New files: {describe_files_without_feature(unnoticed)}."
@@ -5987,6 +6044,11 @@ def evaluate_issues(
                 "untouched": unsync["untouched"],
             }
         )
+    not_checked = (
+        not_checked or twin_analysis.get("inventory_error") or twin_analysis.get("twin_project", {}).get("reason")
+    )
+    if delta_files and not_checked:
+        coverage_gaps.append({"code": "new-files-and-twins-unknown", "reason": not_checked})
 
     return issues, coverage_gaps, report
 

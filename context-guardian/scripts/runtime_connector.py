@@ -646,7 +646,8 @@ def main(argv: list[str] | None = None) -> int:
     if not event:
         event = "start"
 
-    results = [(project, _run_event(project, args.runtime, event, payload)) for project in projects]
+    with context_guard.git_time_limit(context_guard.GIT_HOOK_SECONDS):
+        results = [(project, _run_event(project, args.runtime, event, payload)) for project in projects]
     result = results[0][1] if projects == [folder] else merge_results(folder, results)
     print(json.dumps(shape_output(args.runtime, event, result), ensure_ascii=False, separators=(",", ":")))
     return 0

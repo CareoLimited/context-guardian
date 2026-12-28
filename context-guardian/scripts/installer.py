@@ -507,17 +507,24 @@ def _project_checks(project: Path) -> list[dict[str, str]]:
 
 
 def _profile_reach_checks(project: Path) -> list[dict[str, str]]:
-    """What the profile does not reach: files of no feature, and a twin that is not there."""
+    """What the profile does not reach: notes elsewhere, files of no feature, a twin that is not there."""
+    checks = []
     try:
         profile = context_guard.load_profile(project)
+        outside = context_guard.split_by_location(project, context_guard.referenced_files(profile))[1]
+        if outside:
+            checks.append(_check(
+                "warn", "Rules and notes",
+                f"outside the project, so agents are not told to read them: {', '.join(outside)}",
+                "Move the files into the project and correct the paths in .app-context/profile.json",
+            ))
         files = context_guard.repository_files(project)[0]
     except (context_guard.ProfileError, context_guard.MapError):
-        return []  # reported above
+        return checks  # reported above
     try:
         map_data = context_guard.load_application_map(project, context_guard.MAP_RELATIVE_PATH)
     except context_guard.MapError:
         map_data = None
-    checks = []
     total = len(context_guard.source_files(files))
     found = context_guard.files_without_feature(files, profile, map_data)
     if found:

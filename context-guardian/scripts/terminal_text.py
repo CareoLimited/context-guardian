@@ -55,12 +55,16 @@ def _command_row(item: dict[str, Any]) -> str:
     return text if safety["tier"] == "safe" else f"{text} {'; '.join(safety.get('reasons', []))}"
 
 
+OUTSIDE = "Outside the project, so agents are not told to read it"
+
+
 def _context(result: dict[str, Any]) -> list[str]:
     """What `inspect` and `finish` have in common."""
     return [
         *_section("Changed files", result.get("changed_files", []), result.get("changed_count")),
         *_features(result),
         *_section("Read", result.get("read", [])),
+        *_section(OUTSIDE, result.get("read_outside_project", [])),
         *_section("Checks", [_command_row(item) for item in result.get("validation_plan", [])]),
     ]
 
@@ -176,6 +180,7 @@ def _preflight(result: dict[str, Any]) -> list[str]:
         return [result.get("note") or "No feature matches these words."]
     return ["Features", *(f"  {item['id']}" for item in matched),
             *_section("Read", result.get("read", [])),
+            *_section(OUTSIDE, result.get("read_outside_project", [])),
             *_section("Checks", [_command_row(item) for item in result.get("validation_plan", [])])]
 
 
