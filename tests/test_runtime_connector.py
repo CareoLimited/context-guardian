@@ -89,6 +89,7 @@ class RuntimeConnectorTests(unittest.TestCase):
                     "UserPromptSubmit",
                 ],
                 check=True,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 text=True,
             )
@@ -117,6 +118,7 @@ class RuntimeConnectorTests(unittest.TestCase):
                     "run-that-does-not-exist",
                 ],
                 check=True,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 text=True,
             )
@@ -257,6 +259,7 @@ class RuntimeConnectorTests(unittest.TestCase):
                     "claude-sess-1",
                 ],
                 check=True,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 text=True,
             )
@@ -283,6 +286,7 @@ class RuntimeConnectorTests(unittest.TestCase):
                     "claude-sess-1",
                 ],
                 check=True,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 text=True,
             )
@@ -318,6 +322,7 @@ class RuntimeConnectorTests(unittest.TestCase):
                     "claude-sess-retry",
                 ],
                 check=True,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
             )
 
@@ -339,6 +344,7 @@ class RuntimeConnectorTests(unittest.TestCase):
                     "claude-sess-retry",
                 ],
                 check=True,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 text=True,
             )
@@ -391,6 +397,7 @@ class RuntimeConnectorTests(unittest.TestCase):
                     "gemini-sess-1",
                 ],
                 check=True,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 text=True,
             )
@@ -412,6 +419,7 @@ class RuntimeConnectorTests(unittest.TestCase):
                     "gemini-sess-1",
                 ],
                 check=True,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 text=True,
             )

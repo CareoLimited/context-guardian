@@ -1295,13 +1295,16 @@ class IncrementalRefreshAndPythonASTTests(unittest.TestCase):
             freshness_1 = context_guard.check_map_freshness(project, initial_map)
             self.assertTrue(freshness_1["is_fresh"])
 
-            # 2. Modify src/service.py
+            # 2. Modify src/service.py: a new function, a new import and a new call
             (project / "src" / "service.py").write_text(
-                "from .utils import helper\ndef run():\n    return helper() + 10\n", encoding="utf-8"
+                "from .utils import helper\nfrom .extra import more\n"
+                "def run():\n    return helper() + 10\ndef again():\n    return more()\n", encoding="utf-8"
             )
+            (project / "src" / "extra.py").write_text("def more():\n    return 2\n", encoding="utf-8")
             freshness_2 = context_guard.check_map_freshness(project, initial_map)
             self.assertFalse(freshness_2["is_fresh"])
             self.assertEqual(freshness_2["modified_files"], ["src/service.py"])
+            self.assertEqual(freshness_2["added_files"], ["src/extra.py"])
 
             # 3. Refresh map
             refreshed_map = context_guard.refresh_application_map(project, initial_map)
@@ -1309,7 +1312,17 @@ class IncrementalRefreshAndPythonASTTests(unittest.TestCase):
 
             freshness_3 = context_guard.check_map_freshness(project, refreshed_map)
             self.assertTrue(freshness_3["is_fresh"])
-            self.assertEqual(refreshed_map["summary"]["refreshed_files_count"], 1)
+            self.assertEqual(refreshed_map["summary"]["refreshed_files_count"], 2)
+
+            # A refreshed map says the same as one built from scratch.
+            def content(data: dict) -> tuple[list[str], list[str]]:
+                return tuple(  # type: ignore[return-value]
+                    sorted(json.dumps(item, sort_keys=True) for item in data[key]) for key in ("nodes", "edges")
+                )
+
+            names = {node.get("name") for node in refreshed_map["nodes"]}
+            self.assertLessEqual({"again", "more"}, names)
+            self.assertEqual(content(refreshed_map), content(context_guard.build_application_map(project)))
 
             # 4. CLI refresh-map
             proc = subprocess.run(
@@ -2212,12 +2225,11 @@ class UpgradeTests(unittest.TestCase):
     def test_dry_run_reports_without_writing(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             project = self._legacy_project(directory)
-            before = (project / ".claude" / "settings.json").read_text(encoding="utf-8")
+            before = _tree(project)
             result = context_guard.upgrade_project(project, dry_run=True)
             self.assertTrue(result["dry_run"])
             self.assertGreater(result["changes_pending"], 0)
-            self.assertEqual((project / ".claude" / "settings.json").read_text(encoding="utf-8"), before)
-            self.assertFalse((project / ".gitignore").exists())
+            self.assertEqual(_tree(project), before)
             codes = {f["code"] for f in result["findings"]}
             self.assertIn("missing-package-script", codes)  # npm run typecheck
             self.assertIn("runtime-state-tracked-by-git", codes)
@@ -2308,10 +2320,28 @@ class UpgradeTests(unittest.TestCase):
     def test_legacy_run_record_still_finishes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             project = self._legacy_project(directory)
-            run = context_guard.begin_run(project)
+            (project / "app.json").write_text("{}\n", encoding="utf-8")
+            _git(project, "add", ".")
+            _git(project, "commit", "-q", "-m", "app")
+            head = subprocess.run(["git", "-C", str(project), "rev-parse", "HEAD"],
+                                  check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+            (project / "app.json").write_text('{"changed": true}\n', encoding="utf-8")
+            # A record as 0.1.1 wrote it, open while the command was upgraded.
+            run_id = "run-00112233aabbccdd"
+            (project / ".app-context" / "runs" / f"{run_id}.json").write_text(json.dumps({
+                "schema_version": 1, "run_id": run_id, "status": "ACTIVE", "runtime": "claude-code",
+                "session_id": "s", "turn_id": None, "retry_count": 0,
+                "created_at": "2026-12-20T10:00:00+00:00", "updated_at": "2026-12-20T10:00:00+00:00",
+                "baseline": {
+                    "commit": head, "dirty_tracked": [], "dirty_hashes": {}, "untracked": [],
+                    "captured_at": "2026-12-20T10:00:00+00:00",
+                },
+            }), encoding="utf-8")
             context_guard.upgrade_project(project)
-            result = context_guard.finish_run(project, run["run_id"])
-            self.assertIn(result["decision"], ("allow", "report"))
+            result = context_guard.finish_run(project, run_id)
+            self.assertIn("app.json", result["changed_files"])
+            self.assertEqual([f["id"] for f in result["selected_features"]], ["notifications"])
+            self.assertEqual(result["context_files"], [])
 
 
 @unittest.skipUnless(SYMLINKS, "symlinks are not available to this user")
