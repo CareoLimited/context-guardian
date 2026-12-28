@@ -263,6 +263,11 @@ for an initial language set, lexical imports, conservative unique local-file imp
 resolution, named/aliased import bindings for JavaScript/TypeScript and Python, a
 limited binding-aware lexical call graph, and profile-trigger feature ownership.
 
+Which files count is git's decision: everything it does not ignore is listed, also a folder
+called `build`, `dist`, `coverage` or `vendor`, except `node_modules`, `Pods` and
+`DerivedData`. Such a folder at the root of the project is listed but not read for symbols.
+Without git those names are skipped.
+
 Import/call edges remain inferred rather than compiler-proven. The engine deliberately
 does not guess project-global same-name links. Package aliases, re-exports,
 wildcard/namespace/default semantics, dynamic imports, overloads, method dispatch,

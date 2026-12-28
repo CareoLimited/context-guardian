@@ -2516,6 +2516,42 @@ class TaskDeltaTests(unittest.TestCase):
             self.assertEqual(context_guard.changed_files(project, "HEAD~1"), ["src/checkout/pay.ts"])
 
 
+class FileDiscoveryTests(unittest.TestCase):
+    def test_folder_named_like_build_output_is_followed_unless_git_ignores_it(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve()
+            _init_repo(project)
+            _write(project, {
+                ".gitignore": "/build/\n",
+                "build/out.js": "x\n",
+                "dist/bundle.js": "export function bundled() {}\n",
+                "src/coverage/insure.ts": "export function insure() {}\n",
+                "node_modules/x/index.js": "x\n",
+            })
+            files, _source = context_guard.repository_files(project)
+            self.assertEqual(files, [".gitignore", "dist/bundle.js", "src/coverage/insure.ts"])
+            self.assertEqual(context_guard.changed_files(project, None), files)
+            symbols = [n["name"] for n in context_guard.build_application_map(project)["nodes"] if n["kind"] == "symbol"]
+            self.assertEqual(symbols, ["insure"])  # a committed bundle is listed, not read
+
+    def test_only_a_leading_test_prefix_makes_a_test(self) -> None:
+        for path in ("src/latest_news.ts", "src/contest_page.tsx", "src/pay.mjs", "src/pay.cjs"):
+            self.assertEqual(context_guard.infer_role(path), "source", path)
+        for path in ("src/test_pay.py", "src/pay_test.go", "src/pay.test.mjs"):
+            self.assertEqual(context_guard.infer_role(path), "test", path)
+
+    @unittest.skipUnless(POSIX_SHELL, "Windows does not allow quotes in file names")
+    def test_unusual_file_names_are_read_as_they_are(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = _shop(directory)
+            run_id = context_guard.begin_run(project)["run_id"]
+            _write(project, {'src/checkout/a "b".ts': "export {}\n", "src/checkout/ödeme.ts": "export {}\n"})
+            self.assertEqual(
+                context_guard.finish_run(project, run_id)["changed_files"],
+                ['src/checkout/a "b".ts', "src/checkout/ödeme.ts"],
+            )
+
+
 class RemovedCodeTests(unittest.TestCase):
     def test_deleted_file_reports_its_users_and_the_broken_import(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -2716,6 +2752,15 @@ class FeatureDetectionTests(unittest.TestCase):
     def test_route_folder_with_brackets_matches_its_own_files(self) -> None:
         triggers = self._triggers("app/[id]/page.tsx")["id"]
         self.assertTrue(context_guard.path_matches("app/[id]/page.tsx", triggers[0]))
+
+    def test_folder_names_outside_ascii_get_a_readable_or_stable_id(self) -> None:
+        self.assertEqual(
+            self._triggers("src/ödeme/pay.ts", "src/Işık/light.ts", "src/straße/map.ts"),
+            {"odeme": ["src/ödeme/**"], "isik": ["src/Işık/**"], "strasse": ["src/straße/**"]},
+        )
+        found = self._triggers("src/支付/a.ts", "src/订单/b.ts")
+        self.assertEqual(sorted(found.values()), [["src/支付/**"], ["src/订单/**"]])
+        self.assertTrue(all(context_guard.APP_ID_PATTERN.fullmatch(name) for name in found), found)
 
     def test_flat_project_uses_the_languages_found(self) -> None:
         self.assertEqual(self._triggers("main.go", "store.go", "README.md"), {"core": ["*.go"]})

@@ -68,18 +68,19 @@ EXCLUDED_DIRECTORY_NAMES = {
     ".vscode",
     "Pods",
     "DerivedData",
-    "build",
-    "dist",
-    "coverage",
     "node_modules",
-    "vendor",
 }
+# Usually generated or third-party, but also ordinary folder names (`src/coverage`).
+# In a git repository `.gitignore` decides; without git the name has to.
+OUTPUT_DIRECTORY_NAMES = {"build", "dist", "coverage", "vendor"}
 LANGUAGE_BY_SUFFIX = {
     ".c": "c",
     ".cc": "cpp",
+    ".cjs": "javascript",
     ".cpp": "cpp",
     ".cs": "csharp",
     ".css": "css",
+    ".cts": "typescript",
     ".dart": "dart",
     ".go": "go",
     ".h": "c-header",
@@ -91,7 +92,9 @@ LANGUAGE_BY_SUFFIX = {
     ".kt": "kotlin",
     ".kts": "kotlin",
     ".m": "objective-c",
+    ".mjs": "javascript",
     ".mm": "objective-cpp",
+    ".mts": "typescript",
     ".php": "php",
     ".py": "python",
     ".rb": "ruby",
@@ -366,6 +369,8 @@ def _git_lines(project: Path, args: list[str]) -> list[str]:
     if process.returncode != 0:
         said = process.stderr.strip().splitlines()
         raise GitError(said[0][:300] if said else f"git {args[0]} failed", process.returncode)
+    if "-z" in args:  # file names as they are, without quotes or escapes
+        return [name for name in process.stdout.split("\0") if name]
     return [line.strip() for line in process.stdout.splitlines() if line.strip()]
 
 
@@ -389,7 +394,7 @@ def _head_commit(project: Path) -> str | None:
 
 def _git_dirty_paths(project: Path, head: str | None) -> list[str]:
     """Tracked files that differ from the last commit; before the first one, all that are staged."""
-    return _git_changed_paths(project, "HEAD") if head else _git_lines(project, ["ls-files", "--cached"])
+    return _git_changed_paths(project, "HEAD") if head else _git_lines(project, ["ls-files", "--cached", "-z"])
 
 
 def _git_changed_paths(project: Path, *revisions: str) -> list[str]:
@@ -399,7 +404,7 @@ def _git_changed_paths(project: Path, *revisions: str) -> list[str]:
     match a profile when the application lives in a subdirectory. Rename
     detection is off because it reports only the new name of a moved file.
     """
-    return _git_lines(project, ["diff", "--name-only", "--no-renames", "--relative", *revisions])
+    return _git_lines(project, ["diff", "--name-only", "--no-renames", "--relative", "-z", *revisions])
 
 
 @functools.lru_cache(maxsize=8)
@@ -488,7 +493,7 @@ def changed_files(project: Path, base: str | None) -> list[str]:
             raise MapError(f"invalid --base revision: {base!r}")
         paths.update(_git_changed_paths(project, f"{base}...HEAD"))
     paths.update(_git_dirty_paths(project, head))
-    paths.update(_git_lines(project, ["ls-files", "--others", "--exclude-standard"]))
+    paths.update(_git_lines(project, ["ls-files", "--others", "--exclude-standard", "-z"]))
     return sorted(path for path in paths if _is_task_relevant_path(path))
 
 
@@ -656,7 +661,7 @@ def _filesystem_inventory(project: Path) -> list[str]:
     paths: list[str] = []
     for root, directory_names, file_names in os.walk(project):
         directory_names[:] = sorted(
-            name for name in directory_names if name not in EXCLUDED_DIRECTORY_NAMES
+            name for name in directory_names if name not in EXCLUDED_DIRECTORY_NAMES | OUTPUT_DIRECTORY_NAMES
             and not _protected_path(name) and not (Path(root) / name).is_symlink()
         )
         root_path = Path(root)
@@ -692,8 +697,10 @@ def infer_role(path: str) -> str:
     name = Path(path).name.lower()
     if any(part in {"test", "tests", "__tests__", "spec", "specs"} for part in lowered_parts):
         return "test"
-    if any(token in name for token in (".test.", ".spec.", "test_", "_test.")):
+    if name.startswith("test_") or any(token in name for token in (".test.", ".spec.", "_test.")):
         return "test"
+    if len(lowered_parts) > 1 and lowered_parts[0] in OUTPUT_DIRECTORY_NAMES:
+        return "generated"  # a committed `dist/` or `vendor/` at the root: listed, not read
     if any(part in {"scripts", "tools", "bin"} for part in lowered_parts):
         return "tooling"
     if any(part in {"assets", "images", "fonts", "public", "resources"} for part in lowered_parts):
@@ -3561,7 +3568,7 @@ def _find_onboarded_projects(folder: Path, depth: int = WORKSPACE_SEARCH_DEPTH) 
     except OSError:
         return found
     for child in children:
-        if child.name.startswith(".") or child.name in EXCLUDED_DIRECTORY_NAMES:
+        if child.name.startswith(".") or child.name in EXCLUDED_DIRECTORY_NAMES | OUTPUT_DIRECTORY_NAMES:
             continue
         if (child / PROFILE_RELATIVE_PATH).is_file():
             found.append(child)
@@ -3728,9 +3735,33 @@ def merge_gitignore(project: Path, *, dry_run: bool = False) -> dict[str, Any]:
     return {"target": ".gitignore", "change": change}
 
 
+# Latin letters that Unicode does not split into a base letter and an accent.
+LATIN_LETTERS = str.maketrans({
+    "ı": "i", "ß": "ss", "æ": "ae", "œ": "oe", "ø": "o", "ł": "l", "đ": "d", "ð": "d", "þ": "th",
+})
+
+
+def _latin_letters(value: str) -> str:
+    """`Ödeme` -> `odeme`; letters of other scripts stay as they are."""
+    decomposed = unicodedata.normalize("NFKD", value.lower().translate(LATIN_LETTERS))
+    return "".join(letter for letter in decomposed if not unicodedata.combining(letter))
+
+
 def _sanitize_identifier(value: str, fallback: str) -> str:
-    cleaned = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    cleaned = re.sub(r"[^a-z0-9]+", "-", _latin_letters(value)).strip("-")
     return cleaned or fallback
+
+
+def _feature_identifier(folder: str) -> str:
+    """A feature id for any folder name; empty only when the name has no letter or digit.
+
+    A name in another script cannot be spelled with the letters an id allows, so
+    a short code keeps such folders apart; their triggers show the real name.
+    """
+    if not any(letter.isalnum() and not letter.isascii() for letter in _latin_letters(folder)):
+        return _sanitize_identifier(folder, "")
+    code = hashlib.sha256(unicodedata.normalize("NFC", folder).encode("utf-8", "replace")).hexdigest()[:6]
+    return f"{_sanitize_identifier(folder, 'folder')}-{code}"
 
 
 def detect_package_manager(project: Path) -> str:
@@ -3897,7 +3928,7 @@ def detect_features(all_files: list[str]) -> list[dict[str, Any]]:
     triggers_by_id: dict[str, set[str]] = {}
 
     def add(name: str, trigger: str) -> None:
-        feature_id = _sanitize_identifier(name, "")
+        feature_id = _feature_identifier(name)
         if feature_id:
             triggers_by_id.setdefault(feature_id, set()).add(trigger)
 
@@ -4576,7 +4607,7 @@ def capture_baseline(project: Path) -> dict[str, Any]:
         dirty_tracked = sorted(p for p in set(_git_dirty_paths(project, commit)) if _is_task_relevant_path(p))
         untracked = sorted(
             p
-            for p in set(_git_lines(project, ["ls-files", "--others", "--exclude-standard"]))
+            for p in set(_git_lines(project, ["ls-files", "--others", "--exclude-standard", "-z"]))
             if _is_task_relevant_path(p)
         )
     except GitError as error:
@@ -4601,7 +4632,7 @@ def compute_task_delta(project: Path, baseline: dict[str, Any]) -> list[str]:
         raise GitError(baseline["git_error"])
     head = _head_commit(project)
     dirty = set(_git_dirty_paths(project, head))
-    untracked = set(_git_lines(project, ["ls-files", "--others", "--exclude-standard"]))
+    untracked = set(_git_lines(project, ["ls-files", "--others", "--exclude-standard", "-z"]))
     delta = (dirty - set(baseline.get("dirty_tracked", []))) | (untracked - set(baseline.get("untracked", [])))
 
     # A task may commit its work before the completion hook runs. Dirty-worktree
@@ -4611,7 +4642,7 @@ def compute_task_delta(project: Path, baseline: dict[str, Any]) -> list[str]:
         delta.update(_git_changed_paths(project, f"{before}..{head}"))
     elif head and not before:
         # A repository whose first commit was created during the task.
-        delta.update(_git_lines(project, ["ls-tree", "-r", "--name-only", head]))
+        delta.update(_git_lines(project, ["ls-tree", "-r", "--name-only", "-z", head]))
     delta = {path for path in delta if _is_task_relevant_path(path)}
 
     # Files that already differed at the start are compared by content: git cannot
