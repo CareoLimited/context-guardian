@@ -210,7 +210,11 @@ JS_RESOLUTION_SUFFIXES = (
 PLATFORM_SUFFIXES = (".ios", ".android", ".native", ".web", ".macos", ".windows")
 # An import may name the file the compiler will write: `./pay.js` for `pay.ts`.
 COMPILED_SUFFIXES = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
+# `src/androidTest/kotlin/`, `src/testDebug/java/`, `src/commonTest/kotlin/`
+JVM_TEST_SOURCE = re.compile(r"(^|/)src/(test[A-Z]\w*|\w+Test)/(java|kotlin)/")
 IMPORT_STATEMENT_LINES = 200
+# From this size on, one feature that covers nearly all code is worth a note.
+WIDE_FEATURE_FILES = 30
 TS_CONFIG_FILE = re.compile(r"^(ts|js)config(\.[\w-]+)?\.json$")
 BABEL_CONFIG_FILE = re.compile(r"^(\.babelrc(\.json|\.[cm]?js)?|babel\.config\.(json|[cm]?js|ts))$")
 
@@ -703,6 +707,8 @@ def infer_role(path: str) -> str:
     lowered_parts = [part.lower() for part in Path(path).parts]
     name = Path(path).name.lower()
     if any(part in {"test", "tests", "__tests__", "spec", "specs"} for part in lowered_parts):
+        return "test"
+    if JVM_TEST_SOURCE.search(path.replace("\\", "/")):
         return "test"
     if name.startswith("test_") or any(token in name for token in (".test.", ".spec.", "_test.")):
         return "test"
@@ -2192,6 +2198,19 @@ CHECKER_OPTIONS: dict[str, CheckerOptions] = {
                    "exec toolexec vettool overlay ldflags"),
     "swift": _options("vqlch", "", "filter skip parallel no-parallel enable-code-coverage configuration package-path "
                       "verbose quiet num-workers list-tests skip-build help very-verbose", "xunit-output"),
+    "flutter": _options("vh", "txjr", """
+        help verbose version color no-color suppress-analytics no-version-check name plain-name tags exclude-tags
+        coverage no-coverage branch-coverage coverage-package merge-coverage no-merge-coverage concurrency reporter
+        timeout ignore-timeouts no-ignore-timeouts run-skipped no-run-skipped fail-fast no-fail-fast
+        test-randomize-ordering-seed total-shards shard-index test-assets no-test-assets pub no-pub flavor dart-define
+        track-widget-creation no-track-widget-creation fatal-infos no-fatal-infos fatal-warnings no-fatal-warnings
+        current-package no-current-package congratulate no-congratulate preamble no-preamble watch no-watch""",
+        "update-goldens write coverage-path file-reporter"),
+    "dart": _options("vh", "nNtxpcPjr", """
+        help verbose version color no-color suppress-analytics name plain-name tags exclude-tags platform compiler preset
+        concurrency reporter timeout ignore-timeouts run-skipped no-run-skipped fail-fast no-retry
+        test-randomize-ordering-seed total-shards shard-index chain-stack-traces no-chain-stack-traces
+        fatal-infos fatal-warnings no-fatal-warnings format enable-experiment""", "coverage file-reporter"),
     "bun": _options("t", "", "test-name-pattern timeout bail coverage only todo rerun-each coverage-reporter seed randomize",
                     "u update-snapshots coverage-dir reporter-outfile"),
     "gradle": _options("sSidqwxah", "P", "info debug quiet warn stacktrace full-stacktrace console daemon no-daemon "
@@ -2658,6 +2677,8 @@ def _safe_verification_reason(segment: str) -> str | None:
         return TEST_REASON if args[0] == "test" else ANALYZER_REASON
     if executable == "swift" and args[:1] == ["test"]:
         return TEST_REASON
+    if executable in ("flutter", "dart") and args[:1] in (["analyze"], ["test"]):
+        return TEST_REASON if args[0] == "test" else ANALYZER_REASON
     if executable == "gradle":
         tasks = [arg for arg in args if not arg.startswith("-")]
         names = [task.split(":")[-1] for task in tasks]
@@ -3971,6 +3992,15 @@ def package_scripts(project: Path) -> dict[str, str] | None:
     return {k: v for k, v in scripts.items() if isinstance(k, str) and isinstance(v, str)}
 
 
+def _package_dependencies(project: Path) -> set[str]:
+    try:
+        data = json.loads((project / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    groups = (data.get("dependencies"), data.get("devDependencies")) if isinstance(data, dict) else ()
+    return {name for group in groups if isinstance(group, dict) for name in group}
+
+
 def script_invocation(manager: str, name: str) -> str:
     if manager == "npm":
         return "npm test" if name == "test" else f"npm run {name}"
@@ -4013,6 +4043,8 @@ def _detect_validation_commands(project: Path, all_files: list[str]) -> tuple[li
     scripts = package_scripts(project)
     if scripts is not None:
         is_ts = any(f.endswith((".ts", ".tsx")) for f in all_files)
+        dependencies = _package_dependencies(project)
+        stacks.extend(name for name in ("expo", "react-native") if name in dependencies)
         stacks.append("typescript" if is_ts else "javascript")
         manager = detect_package_manager(project)
         quick_name = next((n for n in ("typecheck", "type-check", "tsc", "lint") if n in scripts), None)
@@ -4043,6 +4075,18 @@ def _detect_validation_commands(project: Path, all_files: list[str]) -> tuple[li
         if not has_tests:
             notes.append("No Python test suite detected; add validation commands to the profile manually.")
 
+    pubspec = project / "pubspec.yaml"
+    flutter = False
+    if pubspec.is_file():
+        text = pubspec.read_text(encoding="utf-8", errors="replace")
+        flutter = bool(re.search(r"^\s+sdk:\s*['\"]?flutter\b|^flutter:", text, re.MULTILINE))
+        tool = "flutter" if flutter else "dart"
+        stacks.append(tool)
+        quick.append(f"{tool} analyze")
+        if any(f.startswith("test/") and f.endswith("_test.dart") for f in all_files):
+            full.append(f"{tool} test")
+        full.append(f"{tool} analyze")
+
     if (project / "Cargo.toml").is_file():
         stacks.append("rust")
         quick.append("cargo check")
@@ -4059,7 +4103,7 @@ def _detect_validation_commands(project: Path, all_files: list[str]) -> tuple[li
     if (project / "Package.swift").is_file():
         stacks.append("swift")
         quick.append("swift test")
-    elif has_xcode:
+    elif has_xcode and not flutter:  # Flutter generates its Xcode project
         stacks.append("swift")
         notes.append("Xcode project detected; add an `xcodebuild test -scheme <Scheme> ...` command to the profile manually.")
 
@@ -4091,15 +4135,66 @@ def source_files(files: list[str]) -> list[str]:
     ]
 
 
+# `app/src/main/java/com/example/shop/pay/Pay.kt`: module, source set, language, the rest.
+JVM_SOURCE = re.compile(r"^(?:(.+?)/)?src/([^/]+)/(java|kotlin)/(.+)$")
+
+
+def _jvm_features(all_files: list[str]) -> tuple[list[tuple[str, str]], set[str]]:
+    """Features of Gradle and Maven modules, and the files they account for.
+
+    Every file of such a module lies below `src/<set>/java/<package>`, so the
+    folders that tell features apart start where the package names diverge. The
+    module with most of the code is split there; any other module is one feature.
+    """
+    modules: dict[str, list[tuple[str, list[str]]]] = {}
+    if not {"package.json", "pubspec.yaml"} & set(all_files):  # there `android/` is only the shell
+        for path in source_files(all_files):
+            match = JVM_SOURCE.match(path)
+            if match:
+                modules.setdefault(match[1] or "", []).append((path, match[4].split("/")))
+    names = [module.rsplit("/", 1)[-1] for module in modules]
+    total = sum(len(entries) for entries in modules.values())
+    found: list[tuple[str, str]] = []
+    covered: set[str] = set()
+    for module, entries in modules.items():
+        short = module.rsplit("/", 1)[-1] or "app"
+        name = short if names.count(short) < 2 else module
+        root = f"{module}/src/" if module else "src/"
+        own_files = [path for path in all_files if path.startswith(root)]
+        covered.update(own_files)
+        packages = [parts[:-1] for _path, parts in entries]
+        shared = len(os.path.commonprefix(packages))
+        folders = {package[shared] for package in packages if len(package) > shared}
+        if len(folders) < 2 or len(entries) * 2 <= total:
+            found.append((name, f"{glob.escape(root)}**"))
+            continue
+        for path in own_files:
+            match = JVM_SOURCE.match(path)
+            parts = match[4].split("/") if match else []
+            if match and len(parts) > shared + 1 and parts[:shared] == packages[0][:shared] and parts[shared] in folders:
+                folder = path[:-len(match[4])] + "/".join(parts[:shared + 1])
+                found.append((parts[shared], f"{glob.escape(folder)}/**"))
+            elif match:
+                found.append((name, glob.escape(path)))
+            else:  # manifest and resources
+                beside = path[len(root):].split("/")
+                trigger = glob.escape(root + "/".join(beside[:2])) + ("/**" if len(beside) > 2 else "")
+                found.append((name, trigger))
+    return found, covered
+
+
 def detect_features(all_files: list[str]) -> list[dict[str, Any]]:
     """Propose features from the folders that really hold source code.
 
     `src/auth` and `lib/auth` are one feature; `src/index.ts` is a file, not a
     feature. A root folder outside the usual containers (`components/` in an Expo
     project) is a feature itself, except the main folder of an Xcode application,
-    which is a container like `src`. Without any folder, one `core` feature
-    covers the languages found.
+    which is a container like `src`. Gradle and Maven modules are described at
+    `_jvm_features`. Without any folder, one `core` feature covers the languages
+    found.
     """
+    jvm, covered = _jvm_features(all_files)
+    all_files = [path for path in all_files if path not in covered]
     sources = source_files(all_files)
     by_root: dict[str, list[list[str]]] = {}
     for path in sources:
@@ -4114,6 +4209,8 @@ def detect_features(all_files: list[str]) -> list[dict[str, Any]]:
         if feature_id:
             triggers_by_id.setdefault(feature_id, set()).add(trigger)
 
+    for name, trigger in jvm:
+        add(name, trigger)
     # Every subfolder of a container counts, also one that holds only data.
     for path in all_files:
         parts = path.split("/")
@@ -4154,12 +4251,19 @@ def feature_coverage(all_files: list[str], profile: dict[str, Any]) -> dict[str,
     sources = source_files(all_files)
     patterns = [pattern for feature in profile["features"] for pattern in feature["triggers"]]
     unmapped = [path for path in sources if not any(path_matches(path, pattern) for pattern in patterns)]
-    return {
+    coverage = {
         "source_files": len(sources),
         "in_a_feature": len(sources) - len(unmapped),
         "not_in_a_feature": unmapped[:10],
         "not_in_a_feature_truncated": len(unmapped) > 10,
     }
+    if len(sources) >= WIDE_FEATURE_FILES:
+        for feature in profile["features"]:
+            owned = sum(any(path_matches(path, pattern) for pattern in feature["triggers"]) for path in sources)
+            if owned * 10 >= len(sources) * 9:
+                coverage["one_feature_covers_most"] = feature["id"]
+                break
+    return coverage
 
 
 def _coverage_notes(all_files: list[str], coverage: dict[str, Any]) -> list[str]:
@@ -4167,6 +4271,11 @@ def _coverage_notes(all_files: list[str], coverage: dict[str, Any]) -> list[str]
     if not total:
         return ["No source files in a known language were found; list your folders in the profile's triggers."]
     notes = [f"{mapped} of {total} source files belong to a feature."]
+    if "one_feature_covers_most" in coverage:
+        notes.append(
+            f"The feature `{coverage['one_feature_covers_most']}` covers nearly all of them, so almost every change "
+            "selects the same notes. Split it in the profile by the folders that matter."
+        )
     if mapped < total:
         notes[0] += " Add triggers for the others (see `coverage`); until then a change to one of them is reported as unmapped."
     languages: dict[str, int] = {}

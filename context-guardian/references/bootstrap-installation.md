@@ -116,13 +116,15 @@ the feature docs.
 
 Bootstrap proposes only validation commands that can run: package.json scripts that are
 defined (using the lockfile's package manager), pytest only when a test suite exists, ruff
-only when configured. Anything it cannot infer (for example an Xcode scheme) is returned in
+only when configured, `flutter` or `dart` `analyze` and `test` for a `pubspec.yaml`. Anything it cannot infer (for example an Xcode scheme) is returned in
 `notes` for a human to add.
 
 Features are proposed from the folders that hold source code: subfolders of `src`, `lib`,
 `app`, `packages`, `internal`, `cmd` and similar containers and of the main folder of an
 Xcode application, and any other root folder with source (`components/` in an Expo
-project). Without such folders one `core` feature covers the languages found. `coverage`
+project). The Gradle or Maven module with most of the code is split into the folders where
+its packages diverge (`com/example/shop/pay`, `.../profile`); other modules are one feature
+each. Without such folders one `core` feature covers the languages found. `coverage`
 reports how many source files belong to a feature and lists up to ten that do not; tests,
 tooling and assets are not counted.
 

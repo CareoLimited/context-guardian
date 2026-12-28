@@ -2909,6 +2909,68 @@ class FeatureDetectionTests(unittest.TestCase):
             {"components": ["components/**"], "tabs": ["app/(tabs)/**"]},
         )
 
+    def test_gradle_module_is_split_where_its_packages_diverge(self) -> None:
+        base = "app/src/main/java/com/example/shop"
+        self.assertEqual(
+            self._triggers("settings.gradle.kts", f"{base}/MainActivity.kt", f"{base}/pay/Pay.kt", f"{base}/pay/ui/Card.kt",
+                           f"{base}/profile/Profile.kt", "app/src/main/AndroidManifest.xml", "app/src/main/res/values/a.xml",
+                           "app/src/test/java/com/example/shop/pay/PayTest.kt",
+                           "app/src/androidTest/java/com/example/shop/FlowTest.kt",
+                           "core/src/main/kotlin/com/example/core/net/Net.kt", "core/src/main/kotlin/com/example/core/db/Db.kt"),
+            {
+                "app": ["app/src/androidTest/java/com/example/shop/FlowTest.kt", "app/src/main/AndroidManifest.xml",
+                        f"{base}/MainActivity.kt", "app/src/main/res/**"],
+                "core": ["core/src/**"],
+                "pay": [f"{base}/pay/**", "app/src/test/java/com/example/shop/pay/**"],
+                "profile": [f"{base}/profile/**"],
+            },
+        )
+        self.assertEqual(
+            self._triggers("pom.xml", "src/main/java/org/x/a/A.java", "src/main/java/org/x/b/B.java"),
+            {"a": ["src/main/java/org/x/a/**"], "b": ["src/main/java/org/x/b/**"]},
+        )
+        # In a React Native or Flutter project the Android folder is only the shell.
+        self.assertEqual(
+            self._triggers("package.json", "src/auth/a.ts", "android/app/src/main/java/com/x/MainActivity.kt"),
+            {"android": ["android/**"], "auth": ["src/auth/**"]},
+        )
+
+    def test_flutter_and_expo_are_recognised(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            _write(project, {
+                "pubspec.yaml": "name: shop\ndependencies:\n  flutter:\n    sdk: flutter\n",
+                "lib/auth/login.dart": "class Login {}\n", "test/login_test.dart": "void main() {}\n",
+                "ios/Runner.xcodeproj/project.pbxproj": "",
+            })
+            files, _source = context_guard.repository_files(project)
+            stacks, quick, full, notes = context_guard._detect_validation_commands(project, files)
+            self.assertEqual((stacks, quick, full, notes),
+                             (["flutter"], ["flutter analyze"], ["flutter test", "flutter analyze"], []))
+            for command in full:
+                self.assertEqual(context_guard.inspect_command_safety(command)["tier"], "safe", command)
+            for command in (
+                "flutter test --update-goldens", "flutter analyze --write=a.txt", "flutter test --coverage-path=../a",
+                "flutter test --local-engine=x", "dart test --coverage=out", "dart test --file-reporter=json:a", "dart fix --apply",
+                "flutter pub get",
+            ):
+                self.assertNotEqual(context_guard.inspect_command_safety(command)["tier"], "safe", command)
+            for command in (
+                "flutter test --coverage -j4 test/login_test.dart", "flutter analyze --no-fatal-infos",
+                "dart test -r expanded -N login", "dart analyze --fatal-infos",
+            ):
+                self.assertEqual(context_guard.inspect_command_safety(command)["tier"], "safe", command)
+            _write(project, {"pubspec.yaml": "name: tool\n", "package.json": '{"dependencies": {"expo": "1", "react-native": "1"}}'})
+            stacks, quick, _full, _notes = context_guard._detect_validation_commands(project, files)
+            self.assertEqual(stacks, ["expo", "react-native", "javascript", "dart", "swift"])
+            self.assertEqual(quick, ["dart analyze"])
+
+    def test_one_feature_that_covers_everything_is_mentioned(self) -> None:
+        files = [f"src/all/f{n}.ts" for n in range(40)]
+        coverage = context_guard.feature_coverage(files, {"features": context_guard.detect_features(files)})
+        self.assertEqual(coverage["one_feature_covers_most"], "all")
+        self.assertTrue(any("`all` covers nearly all" in note for note in context_guard._coverage_notes(files, coverage)))
+
     def test_route_folder_with_brackets_matches_its_own_files(self) -> None:
         triggers = self._triggers("app/[id]/page.tsx")["id"]
         self.assertTrue(context_guard.path_matches("app/[id]/page.tsx", triggers[0]))
