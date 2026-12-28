@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import importlib.util
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -24,6 +26,7 @@ os.environ.setdefault("GIT_COMMITTER_EMAIL", "tests@example.invalid")
 os.environ.setdefault("GIT_CONFIG_GLOBAL", os.devnull)
 # Command approvals go to a per-user file; tests must never touch the real one.
 os.environ["CONTEXT_GUARDIAN_CONFIG_DIR"] = tempfile.mkdtemp(prefix="cg-test-config-")
+atexit.register(shutil.rmtree, os.environ["CONTEXT_GUARDIAN_CONFIG_DIR"], True)
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = ROOT / "context-guardian" / "scripts" / "context_guard.py"
@@ -1745,7 +1748,7 @@ class CommandSafetyTighteningTests(unittest.TestCase):
             "yarn lint",
             "pnpm run typecheck",
             "bun run test",
-            "npx tsc --noEmit",
+            "npx --no-install tsc --noEmit",
             "python3 -m pytest -q",
             "pytest tests/",
             "ruff check .",
@@ -2860,6 +2863,241 @@ class ScriptSafetyTests(unittest.TestCase):
             _write(project, {"package.json": json.dumps({"scripts": {"lint": "eslint . --fix"}})})
             report = context_guard.compact_report(project, profile, ["src/checkout/pay.ts"])
             self.assertEqual(report["validation_plan"][0]["safety"]["tier"], "requires-approval")
+
+
+class CheckerOptionTests(unittest.TestCase):
+    """A recognised tool is a check only with options known to read."""
+
+    def _tier(self, command: str, project: Path | None = None) -> str:
+        return context_guard.command_safety(command, None, project)["tier"]
+
+    def test_commands_that_do_more_than_check_need_approval(self) -> None:
+        for command in (
+            "pytest <(node deploy.js)",
+            "pytest >(tee x)",
+            "pytest =(node deploy.js)",
+            "pytest --basetemp=src",
+            "pytest --basetemp src",
+            "python3 -m pytest --basetemp=src",
+            "pytest -o addopts=--basetemp=src",
+            "pytest @args.txt",
+            "pytest {--basetemp=src,tests}",
+            "PYTEST_ADDOPTS=--basetemp=src pytest",
+            "pytest -p evil",
+            "pytest $ARGS",
+            "eslint -o src/a.js .",
+            "eslint --output-file src/a.js .",
+            "eslint --outputFile=src/a.js .",
+            "eslint --suppress-all .",
+            "jest -u",
+            "jest -iu",
+            "jest -tu",
+            "jest --update-snapshot",
+            "jest --outputFile=src/a.js --json",
+            'jest --config={"globalSetup":"./x"}',
+            "vitest run --coverage.reportsDirectory=src",
+            "vitest init browser",
+            "ruff check --fix-only",
+            "ruff clean",
+            "ruff check --config fix=true",
+            "ruff check -osrc/a.py",
+            "mypy --install-types --non-interactive",
+            "mypy --python-executable=./evil src",
+            "mypy @args",
+            "npx tsc",
+            "npx tsc --noEmit",
+            "bunx jest",
+            "npx --no-install --call=x jest",
+            "npx --no-install evil/jest",
+            "npx evil/jest",
+            "npx --no-install -p evil jest",
+            "tsc --outDir src",
+            "tsc --OUTDIR src",
+            "tsc --noEmit false",
+            "tsc --build --clean",
+            "tsc @opts",
+            "prettier --check -cw .",
+            "go test -ldflags=-extld=./evil ./...",
+            "go test -coverprofile=src/a.go ./...",
+            "cargo test --config target.x.runner=evil",
+            "make -fevil.mk test",
+            "xcodebuild test SWIFT_EXEC=/tmp/x",
+            "xcodebuild test install",
+            "gradlew test -I evil.gradle",
+            "npm test --script-shell=./evil.sh",
+            "npm test --script-sh ./evil.sh",
+            "npm test --prefix ../other",
+            "npm test -- --basetemp=src",
+            "npm test -- --outputFile=src/a.js",
+            "PATH=./evil:$PATH pytest",
+            "NODE_OPTIONS=--require=./evil.js jest",
+            "bun test -u",
+            "semgrep ci",
+            "mocha init src",
+            "black --check -W1 --code x",
+            "pylint -f json:src/a.py src",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self._tier(command), "requires-approval")
+
+    def test_everyday_checks_stay_safe(self) -> None:
+        for command in (
+            "npm test -- publish",
+            "npm test -- deploy",
+            "npm run test -- auth/release.test.ts",
+            "yarn test publish",
+            "pytest",
+            "pytest tests/ -q",
+            "pytest -xvs tests/test_a.py::test_b",
+            'pytest -k "a or b" -m "not slow" --tb=short --maxfail=1',
+            "pytest -n4 --cov=src --cov-report=term-missing",
+            "pytest -p no:cacheprovider",
+            "python3 -m pytest -q",
+            "python -m unittest discover -s tests -v",
+            "jest --ci --coverage --runInBand",
+            "jest -i --testPathPattern=auth",
+            "jest --watchAll=false",
+            "npm test -- --watchAll=false --runInBand",
+            "npm test -- --coverage",
+            'npm test -- -t "logs in"',
+            "CI=1 npm test",
+            "NODE_OPTIONS=--max-old-space-size=4096 jest",
+            "NODE_OPTIONS=--experimental-vm-modules jest",
+            "vitest run --coverage",
+            "vitest run src/a.test.ts --reporter=verbose",
+            'mocha -r ts-node/register "test/**/*.ts" --timeout 5000',
+            "npx --no-install tsc --noEmit -p .",
+            "npx --no-install jest --ci",
+            "npx --no tsc --noEmit",
+            "tsc --noEmit",
+            "tsc -p tsconfig.json --noEmit --pretty false",
+            "eslint .",
+            "eslint . --ext .ts,.tsx --max-warnings 0",
+            'eslint "src/**/*.{ts,tsx}" --cache --quiet',
+            "eslint src -f stylish --report-unused-disable-directives",
+            "ruff check . --select E,F --output-format=github",
+            "ruff format --check .",
+            "black --check --diff .",
+            'prettier --check "src/**/*.{ts,tsx}"',
+            "prettier --check . --log-level warn",
+            "isort --check --profile black .",
+            "mypy src --strict --ignore-missing-imports",
+            "mypy -p app --config-file mypy.ini",
+            "pyright --outputjson",
+            "flake8 --max-line-length=120 src",
+            "pylint src --disable=C0114 -j 4",
+            "shellcheck -x scripts/a.sh",
+            "swiftlint --strict",
+            "swiftlint lint --config .swiftlint.yml",
+            "ktlint --reporter=plain",
+            "cargo test --workspace -- --nocapture --test-threads=1",
+            "cargo clippy --all-targets --all-features -- -D warnings",
+            "cargo fmt --check",
+            "cargo fmt --check --all",
+            "go test ./... -race -count=1 -run TestA",
+            "go test -v ./...",
+            "go vet ./...",
+            "swift test --filter Foo",
+            "./gradlew test --stacktrace --no-daemon",
+            "./gradlew :app:testDebugUnitTest -Pfoo=bar",
+            'xcodebuild test -scheme App -destination "platform=iOS Simulator,name=iPhone 16" -only-testing:AppTests/FooTests CODE_SIGNING_ALLOWED=NO',
+            "bun test --bail",
+            "make -j4 test",
+            "make lint",
+            "npm run lint --silent",
+            "pnpm run typecheck",
+            "semgrep scan --config auto --error",
+            "bandit -r src -ll",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self._tier(command), "safe")
+
+    def test_publishing_is_recognised_however_it_is_started(self) -> None:
+        for command in (
+            "eas update",
+            "eas update --branch main",
+            "npx eas-cli update",
+            "npx eas-cli@latest submit",
+            "yarn eas update --auto",
+            "eas build --auto-submit",
+            "firebase deploy",
+            "firebase --project prod deploy --only hosting",
+            "yarn firebase deploy",
+            "npx -p firebase-tools firebase deploy",
+            "vercel deploy --prod",
+            "vercel --prod",
+            "gh release create v1",
+            "gh -R a/b release create v1",
+            "rm -r -f /",
+            "rm -f -r ~",
+            "rm --recursive --force /",
+            "rm -r /",
+            "rm -rf -- /",
+            'rm -rf "$HOME"',
+            "rm -rf /*",
+            "sudo npm publish",
+            "sudo -u x eas update",
+            "env A=1 git push",
+            "npm --registry https://x publish",
+            "npm exec -- eas update",
+            "npm run publish",
+            "yarn npm publish",
+            "yarn workspace a publish",
+            "yarn workspaces foreach -A npm publish",
+            "pnpm -r publish",
+            "gem push x.gem",
+            "twine upload dist/*",
+            "fastlane ios beta",
+            "fastlane release",
+            "wrangler pages deploy dist",
+            'sh -c "eas update"',
+            "bash -lc 'jest && firebase deploy'",
+            "./gradlew publishReleaseBundle",
+            "docker buildx build --push .",
+            "npx np",
+            "semantic-release",
+            "npx @changesets/cli publish",
+            "npx @changesets/cli@2 publish",
+            "git push",
+            "git subtree push --prefix x origin y",
+            "supabase db push",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self._tier(command), "disallowed")
+        with self.assertRaises(context_guard.ProfileError):
+            context_guard.set_command_trust(ROOT, "eas update", True)
+
+    def test_words_that_only_look_like_publishing(self) -> None:
+        for command in ("eas build:list --channel update", "gh pr list --label deploy", "docker run app push-test",
+                        "./gradlew publishToMavenLocal", "rm -r build", "rm -rf ./build", "firebase emulators:start"):
+            with self.subTest(command=command):
+                self.assertEqual(self._tier(command), "requires-approval")
+
+    def test_the_same_options_inside_a_script(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            for body, arguments, tier in (
+                ("pytest --basetemp=src", "", "requires-approval"),
+                ("eslint -o src/a.js .", "", "requires-approval"),
+                ("mypy --install-types --non-interactive", "", "requires-approval"),
+                ("ruff check --fix-only", "", "requires-approval"),
+                ("eslint .", " -- -o src/a.js", "requires-approval"),
+                ("jest", " -- -iu", "requires-approval"),
+                ("jest --some-new-option", "", "safe"),  # unknown alone does not count against the name
+                ("eslint .", " -- --quiet", "safe"),
+                ("node run-tests.js", " -- release", "safe"),
+            ):
+                _write(project, {"package.json": json.dumps({"scripts": {"test": body}})})
+                with self.subTest(body=body, arguments=arguments):
+                    self.assertEqual(self._tier("npm test" + arguments, project), tier)
+
+    def test_npx_is_safe_only_when_it_has_nothing_to_download(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            self.assertEqual(self._tier("npx tsc --noEmit", project), "requires-approval")
+            _write(project, {"node_modules/.bin/tsc": ""})
+            self.assertEqual(self._tier("npx tsc --noEmit", project), "safe")
+            self.assertEqual(self._tier("npx jest", project), "requires-approval")
 
 
 class UnknownChangesTests(unittest.TestCase):

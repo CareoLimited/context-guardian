@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import atexit
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,6 +29,7 @@ os.environ.setdefault("GIT_CONFIG_GLOBAL", os.devnull)
 os.environ["CONTEXT_GUARD_HOOK_DEBUG"] = "1"
 # Approvals and findings go to per-user files; tests must never touch the real ones.
 os.environ["CONTEXT_GUARDIAN_CONFIG_DIR"] = tempfile.mkdtemp(prefix="cg-test-config-")
+atexit.register(shutil.rmtree, os.environ["CONTEXT_GUARDIAN_CONFIG_DIR"], True)
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = ROOT / "context-guardian" / "scripts" / "runtime_connector.py"

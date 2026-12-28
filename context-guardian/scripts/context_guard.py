@@ -21,7 +21,7 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, NamedTuple
 
 
 PROFILE_RELATIVE_PATH = Path(".app-context/profile.json")
@@ -2055,6 +2055,192 @@ SAFE_DIRECT_TOOLS = {
     "bandit": ANALYZER_REASON,
 }
 CHECK_FLAG_TOOLS = {"black", "prettier", "isort", "swiftformat"}
+
+
+class CheckerOptions(NamedTuple):
+    flags: str  # one-letter options
+    values: str  # one-letter options whose value may follow directly: `-n4`
+    reads: frozenset[str]  # long options known to only read
+    writes: frozenset[str]  # options known to change files or to run another program
+
+
+def _plain_name(option: str) -> str:
+    """`--output-file` and `--outputFile` -> `outputfile`: many tools accept both."""
+    return option.replace("-", "").lower()
+
+
+def _options(flags: str, values: str, reads: str, writes: str = "") -> CheckerOptions:
+    return CheckerOptions(
+        flags, values, frozenset(map(_plain_name, reads.split())),
+        frozenset(name if len(name) == 1 else _plain_name(name) for name in writes.split()),
+    )
+
+
+_COMMON = "help version quiet verbose color no-color config "
+_JS_TEST = _COMMON + (
+    "bail ci silent coverage no-coverage reporter reporters test-name-pattern pass-with-no-tests max-workers "
+    "test-timeout shard run changed "
+)
+# What the recognised checkers may be given without asking, and what is known to
+# do more than check. An option on neither list needs approval, but does not count
+# against a package script that uses it.
+CHECKER_OPTIONS: dict[str, CheckerOptions] = {
+    "pytest": _options("qvxlsh", "kmnrW", _COMMON + """
+        exitfirst maxfail tb last-failed lf failed-first ff new-first nf stepwise sw stepwise-skip collect-only co
+        durations durations-min no-header no-summary strict strict-markers strict-config disable-warnings showlocals
+        no-showlocals capture show-capture log-level log-cli-level import-mode ignore ignore-glob deselect rootdir
+        asyncio-mode cov cov-report cov-branch cov-fail-under no-cov no-cov-on-fail numprocesses maxprocesses dist
+        timeout reruns reruns-delay randomly-seed only-rerun benchmark-skip benchmark-disable markers fixtures
+        doctest-modules pyargs runxfail cache-show full-trace verbosity code-highlight xfail-tb p c""",
+        "basetemp snapshot-update update-snapshots force-regen junitxml junit-xml log-file result-log inline-snapshot "
+        "debug pastebin"),
+    "unittest": _options("vqfbch", "kspt", "verbose quiet failfast buffer catch locals durations start-directory "
+                         "pattern top-level-directory help"),
+    "jest": _options("biwtceofh", "", _JS_TEST + """
+        run-in-band test-path-pattern test-path-patterns find-related-tests only-changed only-failures changed-since
+        changed-files-with-ancestor detect-open-handles force-exit colors no-colors json list-tests no-cache cache
+        clear-mocks reset-mocks restore-mocks run-tests-by-path select-projects ignore-projects projects test-match
+        test-regex test-path-ignore-patterns env root-dir roots randomize seed show-seed no-stack-trace expand
+        error-on-deprecated log-heap-usage use-stderr last-commit debug show-config worker-idle-memory-limit
+        max-concurrency open-handles-timeout collect-coverage collect-coverage-from coverage-reporters
+        coverage-provider coverage-threshold watch-all watchman no-watchman""",
+        "u update-snapshot output-file coverage-directory cache-directory clear-cache init"),
+    "vitest": _options("tcrhv", "", _JS_TEST + """
+        root dir environment globals pool threads no-threads isolate no-isolate file-parallelism no-file-parallelism
+        min-workers hook-timeout retry project typecheck exclude mode hide-skipped-tests log-heap-usage allow-only
+        dangerously-ignore-unhandled-errors watch no-watch sequence.seed sequence.shuffle coverage.enabled
+        coverage.provider coverage.reporter coverage.include coverage.exclude expand-snapshot-diff no-typecheck""",
+        "u update output-file coverage.reports-directory"),
+    "mocha": _options("tgfiRrbupjscAShCV", "", _COMMON + """
+        timeout grep fgrep invert reporter require recursive exit bail ui extension spec ignore exclude parallel jobs
+        retries slow colors no-colors forbid-only forbid-pending check-leaks full-trace async-only sort package file
+        delay dry-run no-timeout no-timeouts no-config no-package diff no-diff inline-diffs no-parallel no-exit
+        pass-on-failing-test-suite fail-zero import"""),
+    "tsc": _options("pvh", "", """
+        help version project no-emit pretty skip-lib-check skip-default-lib-check strict no-implicit-any
+        strict-null-checks no-unused-locals no-unused-parameters no-implicit-returns no-unchecked-indexed-access
+        no-fallthrough-cases-in-switch exact-optional-property-types es-module-interop allow-js check-js jsx lib target
+        module module-resolution types type-roots resolve-json-module isolated-modules list-files list-files-only
+        explain-files trace-resolution diagnostics extended-diagnostics show-config no-error-truncation incremental
+        no-incremental preserve-watch-output force-consistent-casing-in-file-names no-implicit-override composite""",
+        "out-dir out-file out declaration-dir ts-build-info-file generate-trace generate-cpu-profile init clean"),
+    "mypy": _options("vhV", "mpc", _COMMON + """
+        config-file strict ignore-missing-imports follow-imports python-version platform exclude namespace-packages
+        explicit-package-bases show-error-codes hide-error-codes show-error-context show-column-numbers pretty
+        no-error-summary error-summary no-color-output color-output no-incremental incremental module package
+        disallow-untyped-defs disallow-any-generics check-untyped-defs warn-unused-ignores warn-return-any
+        warn-redundant-casts warn-unreachable no-implicit-optional strict-optional strict-equality
+        disable-error-code enable-error-code no-site-packages show-traceback tb skip-version-check local-partial-types
+        disallow-incomplete-defs disallow-untyped-calls warn-unused-configs no-warn-no-return""",
+        "install-types python-executable junit-xml html-report txt-report xml-report xslt-html-report xslt-txt-report "
+        "cobertura-xml-report any-exprs-report linecount-report linecoverage-report lineprecision-report"),
+    "pyright": _options("pvh", "t", _COMMON + "project outputjson level stats warnings threads lib skipunannotated "
+                        "dependencies pythonversion pythonplatform typeshedpath verifytypes ignoreexternal venvpath",
+                        "createstub pythonpath"),
+    "eslint": _options("cfhv", "", _COMMON + """
+        ext max-warnings no-eslintrc no-config-lookup cache no-cache cache-strategy format ignore-path no-ignore
+        ignore-pattern report-unused-disable-directives report-unused-disable-directives-severity
+        report-unused-inline-configs no-inline-config rule env global parser parser-options no-error-on-unmatched-pattern
+        no-warn-ignored warn-ignored pass-on-no-patterns pass-on-unpruned-suppressions stdin stdin-filename debug
+        print-config inspect-config resolve-plugins-relative-to rulesdir plugin concurrency flag stats fix-type
+        fix-dry-run exit-on-fatal-error""",
+        "o fix output-file init suppress-all suppress-rule prune-suppressions cache-location cache-file"),
+    "ruff": _options("qvsenh", "", _COMMON + """
+        select ignore extend-select extend-ignore line-length target-version output-format no-fix no-fix-only diff check
+        statistics show-files show-settings show-fixes preview no-preview exclude extend-exclude force-exclude
+        no-force-exclude respect-gitignore no-respect-gitignore no-cache isolated silent exit-zero exit-non-zero-on-fix
+        stdin-filename per-file-ignores no-unsafe-fixes range all""",
+        "o fix fix-only unsafe-fixes add-noqa output-file"),
+    "flake8": _options("qvhj", "", _COMMON + """
+        max-line-length max-doc-length max-complexity select extend-select ignore extend-ignore count statistics
+        show-source no-show-source exclude extend-exclude filename format hang-closing indent-size per-file-ignores
+        append-config isolated jobs exit-zero benchmark doctests builtins stdin-display-name disable-noqa""",
+        "output-file tee"),
+    "pylint": _options("Eyvhx", "defrsj", _COMMON + """
+        rcfile disable enable errors-only output-format reports score jobs ignore ignore-patterns ignore-paths
+        max-line-length fail-under fail-on recursive load-plugins exit-zero msg-template py-version
+        extension-pkg-allow-list good-names evaluation persistent ignored-modules ignored-classes""",
+        "init-hook output generate-rcfile"),
+    "swiftlint": _options("h", "", _COMMON + "strict lenient reporter path no-cache force-exclude enable-all-rules "
+                          "only-rule progress use-script-input-files use-stdin silence-deprecation-warnings "
+                          "in-process-sourcekit baseline compiler-log-path",
+                          "fix autocorrect format output write-baseline"),
+    "ktlint": _options("havV", "l", _COMMON + "reporter relative debug trace editorconfig limit log-level "
+                       "patterns-from-stdin stdin code-style experimental disabled-rules android", "F format"),
+    "shellcheck": _options("xaVh", "sSeifCPWo", _COMMON + "shell severity exclude include enable format external-sources "
+                           "source-path check-sourced norc rcfile wiki-link-count list-optional"),
+    "semgrep": _options("qvh", "flejc", _COMMON + """
+        error strict json sarif text severity exclude include lang pattern metrics no-git-ignore timeout max-memory jobs
+        baseline-commit test validate disable-version-check enable-version-check dryrun oss-only max-target-bytes
+        exclude-rule timeout-threshold""", "a o autofix output"),
+    "bandit": _options("rliqvhn", "cfxstbap", "recursive severity-level confidence-level format configfile baseline "
+                       "exclude skip tests quiet verbose exit-zero ini profile msg-template help version number "
+                       "aggregate ignore-nosec debug", "o output"),
+    "black": _options("qvhSC", "ltW", _COMMON + "check diff line-length target-version include exclude extend-exclude "
+                      "force-exclude preview fast safe workers skip-string-normalization skip-magic-trailing-comma pyi "
+                      "stdin-filename required-version"),
+    "prettier": _options("clhuv", "", _COMMON + """
+        check list-different ignore-path log-level loglevel plugin no-config no-editorconfig cache ignore-unknown
+        with-node-modules parser no-error-on-unmatched-pattern config-precedence tab-width print-width single-quote
+        trailing-comma no-semi use-tabs prose-wrap end-of-line""", "w write"),
+    "isort": _options("cqvh", "lp", _COMMON + "check check-only diff profile line-length settings-path sp settings-file "
+                      "skip skip-glob extend-skip extend-skip-glob gitignore skip-gitignore src src-path project "
+                      "filter-files show-files stdin jobs", "overwrite-in-place i w in-place write"),
+    "swiftformat": _options("h", "", _COMMON + "lint dryrun strict lenient rules disable enable exclude swift-version "
+                            "reporter base-config no-cache unexclude", "i w in-place write report"),
+    "cargo": _options("prqvh", "Fj", "all workspace package lib bins bin tests test examples example all-targets "
+                      "all-features features no-default-features release locked offline frozen quiet verbose no-run "
+                      "no-fail-fast doc message-format color jobs keep-going profile exclude benches bench manifest-path "
+                      "check no-deps help target ignore-rust-version", "fix config emit"),
+    "go": _options("vhnx", "p", "run race short count timeout cover covermode coverpkg cpu parallel failfast json tags "
+                   "bench benchtime benchmem list shuffle skip vet mod trimpath fullpath",
+                   "exec toolexec vettool overlay ldflags"),
+    "swift": _options("vqlch", "", "filter skip parallel no-parallel enable-code-coverage configuration package-path "
+                      "verbose quiet num-workers list-tests skip-build help very-verbose", "xunit-output"),
+    "bun": _options("t", "", "test-name-pattern timeout bail coverage only todo rerun-each coverage-reporter seed randomize",
+                    "u update-snapshots coverage-dir reporter-outfile"),
+    "gradle": _options("sSidqwxah", "P", "info debug quiet warn stacktrace full-stacktrace console daemon no-daemon "
+                       "parallel no-parallel max-workers continue offline build-cache no-build-cache configuration-cache "
+                       "no-configuration-cache rerun-tasks tests exclude-task configure-on-demand warning-mode dry-run "
+                       "profile help version", "I init-script"),
+    "make": _options("kjsnihwOBC", "j", "jobs keep-going silent quiet dry-run no-print-directory print-directory "
+                     "output-sync always-make directory help"),
+    "xcodebuild": _options("", "", "scheme workspace project destination configuration sdk quiet verbose only-testing "
+                           "skip-testing test-plan enable-code-coverage parallel-testing-enabled target arch json list "
+                           "maximum-parallel-testing-workers parallel-testing-worker-count retry-tests-on-failure "
+                           "test-iterations run-tests-until-failure test-timeouts-enabled show-build-timing-summary "
+                           "hide-shell-script-environment destination-timeout only-test-configuration"),
+}
+SINGLE_DASH_TOOLS = {"tsc", "go", "xcodebuild"}  # `-noEmit`, `-run`, `-scheme`
+# Allowed options that do more than check with some values: options inside a value
+# (`pytest -o addopts=...`), a file to write, or a check that is switched off.
+RISKY_VALUES: dict[tuple[str, str], str] = {
+    ("pytest", "p"): r"^(?!no:)", ("pytest", "o"): "addopts", ("pytest", "overrideini"): "addopts",
+    ("pytest", "covreport"): ":",
+    ("jest", "config"): r"^\s*\{", ("jest", "c"): r"^\s*\{", ("jest", "watchall"): "^(?!false)",
+    ("ruff", "config"): "=",
+    ("pylint", "outputformat"): ":", ("pylint", "f"): ":", ("ktlint", "reporter"): "output=",
+    ("tsc", "noemit"): "(?i)^false$", ("go", "mod"): "^mod$",
+}
+RUNNING_OPTIONS = {"exec", "toolexec", "vettool", "initscript", "I", "inithook", "pythonexecutable", "pythonpath", "config",
+                   "overlay", "ldflags"}
+ACTING_SUBCOMMANDS = {
+    "ruff": {"clean", "server"}, "vitest": {"init"}, "mocha": {"init"},
+    "swiftlint": {"fix", "autocorrect", "baseline", "docs", "generatedocs"},
+    "semgrep": {"ci", "login", "logout", "publish", "installsemgreppro", "lsp", "mcp"},
+    "ktlint": {"installgitprecommithook", "installgitprepushhook", "generateeditorconfig", "applytoidea",
+               "applytoideaproject"},
+}
+READING_SUBCOMMANDS = {"run", "check", "format", "scan", "lint", "analyze", "related", "list"}
+ARGUMENT_FILE_TOOLS = {"tsc", "mypy", "pytest"}  # `mypy @file` takes its options from the file
+RUNNER_OPTIONS = {"--no-install", "--no", "--offline", "--prefer-offline", "--quiet", "-q", "--silent", "--"}
+NPM_OPTIONS_ELSEWHERE = ("scriptshell", "shell", "prefix", "userconfig", "globalconfig", "nodeoptions")
+RUNNING_VARIABLES = re.compile(
+    r"^(PATH|LD_\w+|DYLD_\w+|BASH_ENV|ENV|SHELL|PYTHONSTARTUP|PYTHONHOME|PYTEST_ADDOPTS|PYTEST_PLUGINS|RUBYOPT|PERL5OPT"
+    r"|_?JAVA_(TOOL_)?OPTIONS|JAVA_OPTS|GRADLE_OPTS|GOFLAGS|GIT_\w+|RUSTC\w*|CARGO_(BUILD|TARGET|ENCODED)_\w+|MAKEFLAGS"
+    r"|npm_config_\w+)$", re.IGNORECASE,
+)
+RUNNING_VALUES = re.compile(r"(^|\s)-(r|-require|-import|-loader|-experimental-loader|-env-file)\b|linker")
 PACKAGE_MANAGERS = ("npm", "yarn", "pnpm", "bun")
 VERIFICATION_SCRIPT_NAME = re.compile(
     r"^(test|tests|lint|typecheck|type-check|types|check|tsc|verify|validate)([:._-][\w:.-]*)?$",
@@ -2092,8 +2278,13 @@ MUTATING_ARGUMENTS = (
     "--fix", "--fix-only", "--unsafe-fixes", "--write", "--autofix", "--autocorrect", "--in-place",
     "--apply", "--apply-unsafe", "--update", "--update-snapshots", "--updateSnapshot", "-u",
 )
-# Programs whose `-u` is not "update snapshots": `mocha -u bdd`, `sort -u`.
-OTHER_MEANING_OF_U = {"mocha", "sort", "diff", "python", "python3"}
+# Programs whose `-u` is not "update snapshots": `mocha -u bdd`, `sort -u`, `prettier -u`.
+OTHER_MEANING_OF_U = {"mocha", "prettier", "sort", "diff", "python", "python3"}
+# The same for what is handed to a script whose tool is not known, in any spelling.
+SCRIPT_OPTIONS_THAT_WRITE = {_plain_name(name) for name in MUTATING_ARGUMENTS if name != "-u"} | {
+    "snapshotupdate", "basetemp", "installtypes", "outputfile", "coveragedirectory", "coverage.reportsdirectory",
+    "junitxml", "addnoqa", "suppressall",
+}
 MUTATING_REASON = "Script that by its name or content changes files, publishes or deploys"
 SCRIPT_RUNNERS = {"npm-run-all", "npm-run-all2", "run-s", "run-p"}
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
@@ -2102,7 +2293,7 @@ SHELL_WORDS = {
 }
 # Programs that only start another one, with their options that take a value.
 WRAPPERS: dict[str, tuple[str, ...]] = {
-    "npx": ("--workspace", "-w"), "bunx": (), "pnpx": (), "cross-env": (), "cross-env-shell": (),
+    "npx": ("--workspace", "-w", "--package", "-p"), "bunx": (), "pnpx": (), "cross-env": (), "cross-env-shell": (),
     "dotenv": ("-e", "-v", "-p"), "env-cmd": ("-f", "-e", "-r"), "env": ("-u", "--unset", "-C", "--chdir"),
     "time": (), "nice": ("-n",), "nohup": (), "timeout": ("-s", "--signal", "-k", "--kill-after"),
     "exec": (), "command": (), "caffeinate": ("-t", "-w"),
@@ -2185,6 +2376,13 @@ def _package_script_call(segment: str) -> tuple[str, list[str]] | None:
 MUTATING_VERDICT = {"tier": "requires-approval", "reasons": [MUTATING_REASON]}
 
 
+def _changes_by_argument(args: list[str]) -> bool:
+    """Whether what is handed to a package script makes its tool write."""
+    return _has_option(args, *MUTATING_ARGUMENTS) or any(
+        name in SCRIPT_OPTIONS_THAT_WRITE for name, _ in _given_options("", args)
+    )
+
+
 def _script_verdict(name: str, args: list[str], scripts: dict[str, str], seen: set[str]) -> dict[str, Any] | None:
     """What a package script does beyond checking, or None when nothing was found.
 
@@ -2196,7 +2394,7 @@ def _script_verdict(name: str, args: list[str], scripts: dict[str, str], seen: s
     `seen` is shared by the whole search: every script is read once, and what is
     found in it reaches the first caller, so calling it again adds nothing.
     """
-    if _has_mutating_word(name) or _has_option(args, *MUTATING_ARGUMENTS):
+    if _has_mutating_word(name) or _changes_by_argument(args):
         return MUTATING_VERDICT
     parts = [part for part in (f"pre{name}", name, f"post{name}") if part in scripts]
     # A name that is not read here, such as a script of another package, is not marked as read.
@@ -2204,7 +2402,9 @@ def _script_verdict(name: str, args: list[str], scripts: dict[str, str], seen: s
         return None
     seen.add(name)
     for part in parts:
-        reasons = _shell_text_reasons(scripts[part], scripts, seen)
+        # A package manager appends the arguments to the script, so its tool gets these options.
+        options = [arg for arg in args if arg.startswith("-") and arg != "--"] if part == name else []
+        reasons = _shell_text_reasons(" ".join([scripts[part], shlex.join(options)]).strip(), scripts, seen)
         if reasons:
             return {
                 "tier": "requires-approval",
@@ -2437,17 +2637,7 @@ def _safe_verification_reason(segment: str) -> str | None:
     tokens = _segment_tokens(segment)
     if not tokens:
         return None
-    executable = Path(tokens[0]).name.lower()
-    args = tokens[1:]
-    if executable in ("npx", "bunx"):
-        # `npx --no-install tsc` runs tsc; options before the package name are npx's own.
-        while args and args[0].startswith("-"):
-            args = args[1:]
-        if not args:
-            return None
-        executable, args = Path(args[0]).name.lower(), args[1:]
-    if executable.startswith("python") and len(args) >= 2 and args[0] == "-m":
-        executable, args = args[1].lower(), args[2:]
+    executable, args, _ = _checker(tokens)
 
     if executable in SAFE_DIRECT_TOOLS:
         return SAFE_DIRECT_TOOLS[executable]
@@ -2457,7 +2647,7 @@ def _safe_verification_reason(segment: str) -> str | None:
         if executable == "bun" and args[:1] == ["test"]:
             return TEST_REASON
         name, script_args = _package_script_call(segment) or (None, [])
-        if name and (_has_mutating_word(name) or _has_option(script_args, *MUTATING_ARGUMENTS)):
+        if name and (_has_mutating_word(name) or _changes_by_argument(script_args)):
             return None
         if name and (
             VERIFICATION_SCRIPT_NAME.match(name)
@@ -2473,7 +2663,7 @@ def _safe_verification_reason(segment: str) -> str | None:
         return TEST_REASON if args[0] == "test" else ANALYZER_REASON
     if executable == "swift" and args[:1] == ["test"]:
         return TEST_REASON
-    if executable in ("gradlew", "gradle"):
+    if executable == "gradle":
         tasks = [arg for arg in args if not arg.startswith("-")]
         names = [task.split(":")[-1] for task in tasks]
         if names and all(
@@ -2490,7 +2680,9 @@ def _safe_verification_reason(segment: str) -> str | None:
         ):
             return PACKAGE_SCRIPT_REASON
         return None
-    if executable == "xcodebuild" and "test" in args and not {"archive", "-exportArchive"} & set(args):
+    if executable == "xcodebuild" and "test" in args and not (
+        {"archive", "install", "installsrc", "-exportArchive"} & set(args)
+    ):
         return TEST_REASON
     return None
 
@@ -2499,77 +2691,266 @@ def _has_option(args: list[str], *names: str) -> bool:
     return any(arg == name or arg.startswith(name + "=") for arg in args for name in names)
 
 
+def _checker(tokens: list[str]) -> tuple[str, list[str], list[str] | None]:
+    """(tool, its arguments, options of the `npx` in front of it or None)."""
+    name, args = Path(tokens[0]).name.lower(), tokens[1:]
+    runner: list[str] | None = None
+    if name in ("npx", "bunx"):
+        runner = []
+        while args and args[0].startswith("-"):
+            runner.append(args[0])
+            args = args[1:]
+        # For npx `someone/jest` is a GitHub repository, not a path to `jest`.
+        name, args = (args[0].lower() if "/" in args[0] else Path(args[0]).name.lower(), args[1:]) if args else ("", [])
+    if name.startswith("python") and len(args) >= 2 and args[0] == "-m":
+        name, args = args[1].lower(), args[2:]
+    if name == "gradlew":
+        name = "gradle"
+    if name == "cargo" and args[:1] != ["fmt"] and "--" in args:
+        args = args[:args.index("--")]  # the rest is for the test program or the compiler's lints
+    return name, args, runner
+
+
+def _given_options(tool: str, args: list[str]) -> list[tuple[str, str]]:
+    """Every option with the value it may have; long names as in `_plain_name`."""
+    takes_value = CHECKER_OPTIONS[tool].values if tool in CHECKER_OPTIONS else ""
+    found: list[tuple[str, str]] = []
+    for index, arg in enumerate(args):
+        if not arg.startswith("-") or not arg.strip("-"):
+            continue
+        following = args[index + 1] if index + 1 < len(args) else ""
+        if arg.startswith("--") or (tool in SINGLE_DASH_TOOLS and len(arg) > 2):
+            name, *value = re.split("[=:]" if tool in SINGLE_DASH_TOOLS else "=", arg, maxsplit=1)
+            found.append((_plain_name(name), value[0] if value else following))
+            continue
+        # `-iu` is `-i -u`; in `-n4` and `-t=x` the rest is a value.
+        for position, letter in enumerate(arg[1:], 2):
+            rest = arg[position:]
+            found.append((letter, rest.lstrip("=") or following))
+            if letter in takes_value or not rest[:1].isalpha():
+                break
+    return found
+
+
+def _acting_subcommand(tool: str, args: list[str]) -> str | None:
+    for word in (_plain_name(arg) for arg in args if not arg.startswith("-")):
+        if word in READING_SUBCOMMANDS:
+            return None
+        if word in ACTING_SUBCOMMANDS.get(tool, ()):
+            return word
+    return None
+
+
 # A recognised checker stops being a read-only check with some options: it
 # rewrites files, downloads code, or runs another program it is handed.
 def _unsafe_option_reason(segment: str) -> str | None:
+    """Options known to do more than check. Also applied inside package scripts."""
     tokens = _segment_tokens(segment)
     if not tokens:
         return None
-    executable = Path(tokens[0]).name.lower()
-    args = tokens[1:]
-    if executable in ("npx", "bunx"):
-        runner_options = []
-        while args and args[0].startswith("-"):
-            runner_options.append(args[0])
-            args = args[1:]
-        # Only the runner's own options, not those of the tool it starts (`tsc -p .`).
-        if _has_option(runner_options, "--yes", "-y", "--package", "-p"):
-            return "Package runner allowed to download and run code"
-        if not args:
-            return None
-        executable, args = Path(args[0]).name.lower(), args[1:]
-    if executable.startswith("python") and len(args) >= 2 and args[0] == "-m":
-        executable, args = args[1].lower(), args[2:]
-
+    tool, args, runner = _checker(tokens)
+    # Only the runner's own options, not those of the tool it starts (`tsc -p .`).
+    if runner and _has_option(runner, "--yes", "-y", "--package", "-p", "--call", "-c"):
+        return "Package runner allowed to download and run code"
+    if tool == "npm":
+        own = args[:args.index("--")] if "--" in args else args
+        for name, _ in _given_options(tool, own):
+            # npm completes shortened names: `--script-sh`.
+            if name == "C" or (len(name) > 2 and any(option.startswith(name) for option in NPM_OPTIONS_ELSEWHERE)):
+                return "Option that runs another program or the script of another package"
     writes = "Option that rewrites project files"
-    if executable == "eslint" and _has_option(args, "--fix"):
+    if tool == "ruff" and args[:1] == ["format"] and not _has_option(args, "--check", "--diff"):
         return writes
-    if executable in ("jest", "vitest", "pytest") and _has_option(
-        args, "--updateSnapshot", "--update", "--snapshot-update", *(() if executable == "pytest" else ("-u",))
-    ):
-        return writes
-    if executable == "ruff" and (
-        _has_option(args, "--fix", "--unsafe-fixes")
-        or (args[:1] == ["format"] and not _has_option(args, "--check", "--diff"))
-    ):
-        return writes
-    if executable in CHECK_FLAG_TOOLS and _has_option(args, "--write", "-w", "--in-place", "-i"):
-        return writes
-    if executable == "swiftlint" and (_has_option(args, "--fix", "--autocorrect") or args[:1] in (["fix"], ["autocorrect"])):
-        return writes
-    if executable == "ktlint" and _has_option(args, "-F", "--format"):
-        return writes
-    if executable == "semgrep" and _has_option(args, "--autofix"):
-        return writes
-    if executable == "cargo" and args[:1] == ["clippy"] and _has_option(args, "--fix"):
-        return writes
-    if executable == "go" and _has_option(args, "-exec", "--exec", "-toolexec", "--toolexec", "-vettool", "--vettool"):
-        return "Option that runs another program"
-    if executable in ("gradlew", "gradle") and _has_option(args, "-I", "--init-script"):
-        return "Option that runs another program"
+    if _acting_subcommand(tool, args):
+        return "Subcommand that does more than check"
+    if tool in CHECKER_OPTIONS:
+        for name, value in _given_options(tool, args):
+            if name in CHECKER_OPTIONS[tool].writes:
+                return "Option that runs another program" if name in RUNNING_OPTIONS else writes
+            risky = RISKY_VALUES.get((tool, name))
+            if risky and re.search(risky, value):
+                return f"Option with a value that does more than check: {name}={value[:80]}"
+    return None
+
+
+def _unlisted_reason(segment: str, project: Path | None) -> str | None:
+    """Why a command that looks like a check is still not run unasked.
+
+    Tools gain options faster than a list of bad ones could follow, so an option
+    has to be known to only read.
+    """
+    try:
+        words = shlex.split(segment)
+    except ValueError:
+        return "Unreadable quoting"
+    tokens = _segment_tokens(segment) or []
+    for assignment in words[:len(words) - len(tokens)]:
+        name, value = assignment.split("=", 1)
+        if RUNNING_VARIABLES.match(name) or (name in ("NODE_OPTIONS", "RUSTFLAGS") and RUNNING_VALUES.search(value)):
+            return f"Variable that can make the tool run something else: {name}"
+    for token in tokens:
+        if re.search(r"\{([^}]*,)?-", token):
+            return "Brace expansion that can add options"
+        if token.startswith("$"):
+            return "Shell variable whose value is not known"
+    tool, args, runner = _checker(tokens)
+    if runner is not None:
+        other = [option for option in runner if option not in RUNNER_OPTIONS]
+        if other:
+            return f"Option not known to be harmless: {other[0]}"
+        local = project is not None and any(
+            (project / "node_modules" / ".bin" / (tool + ending)).exists() for ending in ("", ".cmd")
+        )
+        if not local and not _has_option(runner, "--no-install", "--no"):
+            return "Package runner that may download and run code; `--no-install` prevents that"
+    if tool in ARGUMENT_FILE_TOOLS and any(arg.startswith("@") for arg in args):
+        return "Options read from a file"
+    if tool == "xcodebuild" and any(re.match(r"[A-Z][A-Z0-9_]*=(?!(YES|NO|)$)", arg) for arg in args):
+        return "Build setting not known to be harmless"
+    known = CHECKER_OPTIONS.get(tool)
+    if known:
+        for name, _ in _given_options(tool, args):
+            if name not in known.reads and not (len(name) == 1 and name in known.flags + known.values):
+                return f"Option of {tool} not known to only read: {'-' if len(name) == 1 else '--'}{name}"
     return None
 
 
 GIT_OPTIONS_WITH_VALUE = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env")
 
 
+REGISTRY = "Package repository publishing command"
+DEPLOYMENT = "Publishing or deployment command"
+_MANAGER_PUBLISHES = (
+    "publish", "unpublish", "run publish", "run-script publish", "npm publish", "workspace * publish",
+    "workspace * npm publish", "workspace * run publish", "workspaces foreach npm publish",
+)
+_LANES = ("release", "deliver", "supply", "pilot", "deploy", "beta", "publish", "submit", "upload_to_*")
+# Subcommands that publish, push or deploy. An empty one means the program itself does.
+PUBLISHING_COMMANDS: dict[str, tuple[str, tuple[str, ...]]] = {
+    **{name: (REGISTRY, _MANAGER_PUBLISHES) for name in PACKAGE_MANAGERS},
+    **{name: (REGISTRY, ("publish", "upload")) for name in ("cargo", "pip", "pip3", "twine", "poetry", "uv", "hatch",
+                                                            "flit", "pdm", "lerna", "changeset", "@changesets/cli")},
+    **{name: (REGISTRY, ("",)) for name in ("np", "semantic-release", "release-it")},
+    "gem": (REGISTRY, ("push", "publish", "upload")),
+    "dart": (REGISTRY, ("pub publish",)), "flutter": (REGISTRY, ("pub publish",)),
+    "pod": (REGISTRY, ("trunk push",)), "nuget": (REGISTRY, ("push",)), "dotnet": (REGISTRY, ("nuget push",)),
+    "mvn": (REGISTRY, ("deploy",)), "helm": (REGISTRY, ("push",)),
+    "git": ("Remote repository mutation", ("push", "subtree push", "lfs push", "send-pack")),
+    **{name: ("Container registry publishing", ("push", "compose push", "image push"))
+       for name in ("docker", "podman", "docker-compose")},
+    "eas": (DEPLOYMENT, ("submit", "update", "deploy", "update:republish", "update:roll*", "metadata:push")),
+    "expo": (DEPLOYMENT, ("publish", "publish:*", "upload", "upload:*")),
+    "firebase": (DEPLOYMENT, ("deploy", "hosting:channel:deploy", "hosting:clone", "appdistribution:distribute")),
+    "vercel": (DEPLOYMENT, ("deploy", "promote", "rollback", "redeploy")),
+    "netlify": (DEPLOYMENT, ("deploy",)), "fly": (DEPLOYMENT, ("deploy",)),
+    "heroku": (DEPLOYMENT, ("container:release",)),
+    "wrangler": (DEPLOYMENT, ("deploy", "publish", "pages deploy", "pages publish", "versions deploy")),
+    "gh": (DEPLOYMENT, ("release create", "release upload", "release edit", "release delete", "pr merge", "repo delete",
+                        "workflow run")),
+    "glab": (DEPLOYMENT, ("release create", "mr merge")),
+    "fastlane": (DEPLOYMENT, tuple(f"{place}{lane}" for lane in _LANES for place in ("", "ios ", "android ", "mac ", "run "))),
+    "gcloud": (DEPLOYMENT, ("app deploy", "run deploy", "functions deploy", "* run deploy", "* functions deploy")),
+    "aws": (DEPLOYMENT, ("cloudformation deploy",)),
+    **{name: (DEPLOYMENT, ("deploy",)) for name in ("cdk", "serverless", "sls", "sam")},
+    "amplify": (DEPLOYMENT, ("publish", "push")), "supabase": (DEPLOYMENT, ("db push", "functions deploy")),
+    "railway": (DEPLOYMENT, ("up", "deploy")), "clasp": (DEPLOYMENT, ("push", "deploy")),
+    "surge": (DEPLOYMENT, ("",)), "gh-pages": (DEPLOYMENT, ("",)),
+    "code-push": (DEPLOYMENT, ("release*",)), "appcenter": (DEPLOYMENT, ("codepush release*", "distribute release")),
+    "xcrun": (DEPLOYMENT, ("notarytool submit",)),
+}
+PROGRAM_ALIASES = {"eas-cli": "eas", "firebase-tools": "firebase", "netlify-cli": "netlify", "flyctl": "fly",
+                   "expo-cli": "expo", "now": "vercel"}
+PUBLISHING_OPTIONS = {"vercel": ("--prod",), "eas": ("--auto-submit", "--auto-submit-with-profile"), "docker": ("--push",),
+                      "xcrun": ("--upload-app", "--upload-package")}
+PUBLISHING_GRADLE_TASK = re.compile(
+    r"^(publish|publish\w*(Bundle|Apk|Listing)|publishTo(?!MavenLocal)\w+|publishAllPublications\w*|uploadArchives"
+    r"|appDistributionUpload\w*)$"
+)
+# `/`, `~`, `$HOME`, everything directly in them, and with `rm -rf` any path below them.
+HOME_OR_ROOT = re.compile(r"^(/|~|\$HOME|\$\{HOME\})/?\*?$")
+BELOW_HOME_OR_ROOT = re.compile(r"^(/|~|\$HOME|\$\{HOME\})")
+
+
+def _is_subcommand(args: list[str], words: list[str]) -> bool:
+    """Whether arguments can be read as this subcommand, with options in between.
+
+    `--registry https://x publish` is `publish`; `test -- publish` is not. The word
+    after an option may be its value or the subcommand, so both are considered.
+    """
+    if not words:
+        return True
+    after_option = False
+    for index, arg in enumerate(args):
+        if arg == "--":
+            return False
+        if arg.startswith("-"):
+            after_option = "=" not in arg
+            continue
+        if fnmatch.fnmatchcase(arg.lower(), words[0]) and _is_subcommand(args[index + 1:], words[1:]):
+            return True
+        if not after_option:
+            return False
+        after_option = False
+    return False
+
+
+def _manager_program(manager: str, args: list[str]) -> list[str]:
+    """The program behind `npm exec --`, `yarn dlx`, `pnpm exec` or plain `yarn`."""
+    with_value = MANAGER_OPTIONS_WITH_VALUE + (("-w",) if manager == "npm" else ())
+    rest = _skip_options(args, with_value)
+    if rest[:1] == ["workspace"] and manager == "yarn":
+        return _manager_program(manager, rest[2:])
+    if rest and rest[0] in ("exec", "dlx", "x"):
+        return _skip_options(rest[1:], with_value)
+    if rest and rest[0] == "run" and manager != "npm":
+        return _skip_options(rest[1:], with_value)
+    return [] if manager == "npm" or not rest or rest[0] in PACKAGE_MANAGER_BUILTINS else rest
+
+
 def _disallowed_token_reason(segment: str) -> str | None:
-    """Catch what the patterns miss when options sit between tool and verb:
-    `git -C . push`, `npm --registry https://x publish`."""
-    tokens = _segment_tokens(segment)
+    """What the patterns above cannot see: options between tool and verb, a program
+    behind `npx`, `yarn` or `sudo`, and which argument is the verb at all."""
+    return _publishing_reason(_segment_tokens(segment) or [])
+
+
+def _publishing_reason(tokens: list[str]) -> str | None:
+    tokens = _started_program(tokens)
+    while tokens and _program_name(tokens[0]) in ("sudo", "doas"):
+        tokens = _started_program(_skip_options(tokens[1:], ("-u", "-g", "-h", "-p", "-C")))
     if not tokens:
         return None
-    executable = Path(tokens[0]).name.lower()
     args = tokens[1:]
-    if executable == "git":
-        verb, _ = _git_verb(args)
-        if verb == "push" or (verb == "commit" and _has_option(args, "--amend")):
-            return "Remote repository mutation"
-    if executable in ("npm", "yarn", "pnpm", "bun", "cargo", "gem", "pip", "pip3", "twine", "poetry", "uv"):
-        if "publish" in args or "upload" in args:
-            return "Package repository publishing command"
-    if executable in ("docker", "podman") and "push" in args:
-        return "Container registry publishing"
+    scoped = re.sub(r"(?<=.)@[^/]*$", "", tokens[0]).lower()  # `@changesets/cli@2` has a slash in its name
+    program = scoped if scoped in PUBLISHING_COMMANDS else _program_name(tokens[0])
+    program = PROGRAM_ALIASES.get(program, program)
+    if program in SHELLS:
+        flag = next((index for index, arg in enumerate(args) if re.fullmatch(r"-[a-z]*c[a-z]*", arg)), None)
+        text = _skip_options(args[flag:])[:1] if flag is not None else []
+        for segment in _scan_shell(text[0])[0] if text else []:
+            reason = _disallowed_token_reason(segment)
+            if reason:
+                return reason
+        return None
+    reason, subcommands = PUBLISHING_COMMANDS.get(program, ("", ()))
+    if any(_is_subcommand(args, words.split()) for words in subcommands) or _has_option(
+        args, *PUBLISHING_OPTIONS.get(program, ())
+    ):
+        return reason
+    if program == "git" and _git_verb(args)[0] == "push":
+        return reason
+    if program == "git" and _git_verb(args)[0] == "commit" and _has_option(args, "--amend"):
+        return reason
+    if program in ("gradle", "gradlew") and any(PUBLISHING_GRADLE_TASK.match(arg.split(":")[-1]) for arg in args):
+        return REGISTRY
+    if program == "rm":
+        letters = "".join(arg[1:] for arg in args if re.match(r"-[A-Za-z]", arg))
+        recursive = "r" in letters.lower() or "--recursive" in args
+        target = BELOW_HOME_OR_ROOT if "f" in letters or "--force" in args else HOME_OR_ROOT
+        if recursive and any(target.match(arg) for arg in args if not arg.startswith("-")):
+            return "Destructive file deletion (root or home directory)"
+    if program in PACKAGE_MANAGERS:
+        started = _manager_program(program, args)
+        return _publishing_reason(started) if started else None
     return None
 
 
@@ -2587,6 +2968,7 @@ SHELL_SEPARATOR = re.compile(r"\|\||&&|\|&|;|\||&|\n|\r")
 # checker that guesses how a shell reads `\;` is a checker that can be fooled.
 SHELL_ESCAPE_PATTERNS = [
     (re.compile(r"\$\(|`"), "Command substitution"),
+    (re.compile(r"[<>=]\("), "Process substitution"),
     (re.compile(r"\$\{[^}]*\}"), "Parameter expansion"),
     (re.compile(r">\s*\S"), "Output redirection"),
     (re.compile(r"\bxargs\b|\beval\b|\bsource\b|^\s*\.\s"), "Indirect command execution"),
@@ -2621,12 +3003,17 @@ def _pattern_verdict(segment: str) -> dict[str, Any] | None:
     return {"tier": "requires-approval", "reasons": reasons} if reasons else None
 
 
-def _classify_segment(segment: str, scripts: dict[str, str] | None = None) -> dict[str, Any]:
+def _classify_segment(
+    segment: str, scripts: dict[str, str] | None = None, project: Path | None = None
+) -> dict[str, Any]:
     verdict = _pattern_verdict(segment)
     if verdict:
         return verdict
 
     safe_reason = _safe_verification_reason(segment)
+    unlisted = _unlisted_reason(segment, project) if safe_reason else None
+    if unlisted:
+        return {"tier": "requires-approval", "reasons": [unlisted]}
     if safe_reason and scripts:
         verdict = _package_call_verdict(segment, scripts)
         if verdict:
@@ -2635,7 +3022,7 @@ def _classify_segment(segment: str, scripts: dict[str, str] | None = None) -> di
         return {"tier": "safe", "reasons": [safe_reason]}
 
     call = _package_script_call(segment)
-    if call and (_has_mutating_word(call[0]) or _has_option(call[1], *MUTATING_ARGUMENTS)):
+    if call and (_has_mutating_word(call[0]) or _changes_by_argument(call[1])):
         return MUTATING_VERDICT
     return {
         "tier": "requires-approval",
@@ -2815,7 +3202,7 @@ def _inspect_command_safety(command: str, project: Path | None = None) -> dict[s
             "segments": [{"command": trimmed, "tier": "requires-approval", "reasons": ["Unclosed quote"]}],
         }
 
-    verdicts = [(segment, _classify_segment(segment, scripts)) for segment in segments]
+    verdicts = [(segment, _classify_segment(segment, scripts, project)) for segment in segments]
     worst = max(verdicts, key=lambda item: TIER_ORDER[item[1]["tier"]])[1]["tier"]
 
     reasons: list[str] = []

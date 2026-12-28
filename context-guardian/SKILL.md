@@ -59,7 +59,7 @@ For tasks that change application code (skip for text, comment or docs-only edit
 With hooks installed (Claude Code, Gemini CLI) steps 1 and 4 run automatically.
 If the command is missing, tell the user and continue without it.
 
-1. `context-guardian begin --project <path>` — keep the `run_id`. A folder inside the
+1. `context-guardian begin --project <path>` and keep the `run_id`. A folder inside the
    application works too; `project` in the answer is the application it found.
 2. Before editing, read `.app-context/invariants/product.md` and the feature note that
    covers the files you will change; `triggers` in `.app-context/profile.json` maps files

@@ -82,5 +82,5 @@
   <rect x="842" y="347" width="74" height="18" rx="9" fill="var(--red-bg)"/>
   <text class="small" x="879" y="360" text-anchor="middle" fill="var(--red)">disallowed</text>
   <text class="body muted" x="676" y="400">Safe checks may run unasked;</text>
-  <text class="body muted" x="676" y="420">pushing is always blocked.</text>
+  <text class="body muted" x="676" y="420">pushing never counts as safe.</text>
 </svg>

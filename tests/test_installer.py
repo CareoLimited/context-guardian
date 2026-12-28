@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import importlib.util
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,6 +17,7 @@ os.environ.setdefault("GIT_COMMITTER_NAME", "Context Guardian Tests")
 os.environ.setdefault("GIT_COMMITTER_EMAIL", "tests@example.invalid")
 os.environ.setdefault("GIT_CONFIG_GLOBAL", os.devnull)
 os.environ["CONTEXT_GUARDIAN_CONFIG_DIR"] = tempfile.mkdtemp(prefix="cg-test-config-")
+atexit.register(shutil.rmtree, os.environ["CONTEXT_GUARDIAN_CONFIG_DIR"], True)
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "context-guardian" / "scripts"

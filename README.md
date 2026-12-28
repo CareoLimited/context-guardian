@@ -138,7 +138,7 @@ anything.
   features/*.md        what each feature is and must keep doing                   (commit)
   invariants/*.md      rules that apply to every change                           (commit)
   generated/           the code-derived map, refreshed automatically              (commit)
-  runs/ findings.json watcher.json   per-turn state                               (ignored)
+  runs/ watcher.json   per-turn state                                             (ignored)
 ```
 
 Curated files are yours; Context Guardian never rewrites them, and tells you when an agent
@@ -148,7 +148,10 @@ edits the profile or a rule, or deletes any of them. The map is regenerated from
 
 - **Commands.** Validation commands are classified as `safe`, `requires-approval`, or
   `disallowed`, segment by segment, the way a shell would run them. Agents may run only
-  `safe` commands unasked. Publishing and pushing are always disallowed. A package script
+  `safe` commands unasked. Known publishing and pushing commands are always `disallowed` and
+  cannot be approved. This is a verdict for the agent: Context Guardian does not run or stop
+  commands itself. A test or lint tool is `safe` only with options known to read, and `npx`
+  only with `--no-install` or for a tool the project has installed. A package script
   with a check's name, such as `npm run lint`, is read together with the scripts it calls:
   a name like `lint:fix` or `test-and-deploy`, or a known command in it that writes,
   deletes, deploys or pushes, needs approval. Programs it starts (`node scripts/x.js`, a
@@ -158,8 +161,10 @@ edits the profile or a rule, or deletes any of them. The map is regenerated from
   `commands.trusted`; it takes effect only after you approve it on your machine with
   `context-guardian trust --project . --command "<cmd>"`. Approvals are stored in your
   user configuration, never in a repository.
-- **Writes stay in the project.** Every file Context Guardian writes or deletes is checked
-  first; nothing follows a symlink out of the repository.
+- **Files stay in the project.** Every file Context Guardian writes or deletes in it is
+  checked first; nothing follows a symlink out of the repository. Notes and rules that lead
+  outside the project are never handed to an agent. Approvals and the findings of `watch` are
+  kept in your user configuration.
 - **No network, no telemetry.** The engine reads your repository and runs `git`.
 
 ## Commands

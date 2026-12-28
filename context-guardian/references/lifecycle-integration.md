@@ -43,7 +43,9 @@ context-guardian abort  --project <path> --run <id> [--reason <reason>]
 
 `begin` returns a unique run ID and persists a baseline. `finish` calculates the task
 delta and returns a single bounded JSON decision envelope (`allow`, `retry`, `report`,
-`error`). `abort` transitions the run to `ABORTED`. Run records are stored in
+`error`). `--project` may be a folder inside the application: `begin` uses the nearest folder
+above it that has a profile, the other commands the one that holds the run. Without a profile
+`begin` writes nothing and suggests `bootstrap`. `abort` transitions the run to `ABORTED`. Run records are stored in
 `.app-context/runs/<run_id>.json`.
 
 ## Runtime Lifecycle Connector
@@ -76,7 +78,14 @@ context-guardian hook [--project <path>] --runtime claude-code|gemini-cli|generi
   blocks with the issues and the references to read. `report` (warnings, or errors after
   the retry cap) blocks exactly once with the instruction to describe the findings to the
   user and ask; the run mapping is cleared first, so the follow-up completion event finds
-  no active run and ends the turn.
+  no active run and ends the turn. `error` (git could not tell what changed) blocks nothing;
+  the user reads it as `systemMessage`, once per session and cause.
+- **Interrupted turns**: a turn stopped by the user never reaches the completion event. The
+  next start event of the same session goes on with its run and baseline, unless that run has
+  been idle for 12 hours, so the changes made before the interruption are still checked.
+- **Several sessions in one folder**: git shows what changed, not who changed it. When another
+  session had a run open at the same time, reports and notes say that a change may be from it
+  (`other_sessions` in the result of `finish`).
 - **Diagnostics**: `--runtime generic` or `CONTEXT_GUARD_HOOK_DEBUG=1` prints the full
   internal result (run ID, issues, run status) instead of the runtime-shaped output.
 - **Project resolution**: `--project` is optional. The connector uses `--project`, then
@@ -90,7 +99,7 @@ context-guardian hook [--project <path>] --runtime claude-code|gemini-cli|generi
   (relative paths; entries that lead outside the folder are ignored). A hook started there
   opens one run per listed application and answers once, with each text headed
   `In <application>/:`. An application without changes adds nothing.
-- **Automatic preflight**: Start events route the supplied prompt and inject only the
+- **Automatic preflight**: With `hooks.preflight`, start events route the prompt and inject only the
   bounded feature, file, reference, and validation selection into that turn.
 - **Session state**: Persists collision-resistant session-to-run mappings atomically
   in `.app-context/runs/session_<safe-id>_<digest>.json`.
@@ -156,6 +165,10 @@ Do not store the complete user prompt by default. A non-reversible prompt digest
 runtime-provided turn identifier is sufficient for correlation unless a later
 documented privacy decision authorizes more.
 
+If git does not answer (no repository, a broken one, or no git), the baseline records the reason
+in `git_error` and `begin` returns a `warning`. Before the first commit, every staged file
+counts as changed.
+
 Git paths are taken relative to the application, which may be a subdirectory of its
 repository, and without rename detection, so a moved file counts under both names.
 
@@ -187,6 +200,10 @@ The monitor:
 - uses no LLM or remote service;
 - never edits application source;
 - never runs deployment or externally mutating commands;
+- keeps its findings in the user's configuration (`findings/` next to the approvals), never in
+  the project, where a downloaded repository could bring its own. Text taken from file names is
+  shortened to one line before an agent reads it;
+- forgets a finding that a complete scan no longer sees, so it is news if it comes back;
 - writes state below an operating-system cache location;
 - has an inactivity timeout and exits on finish, abort, or stale-run cleanup;
 - logs to bounded files and never writes ordinary logs to hook JSON stdout.
@@ -218,7 +235,9 @@ The shared engine should return a bounded object equivalent to:
 - `allow`: completion may proceed;
 - `retry`: actionable problems should be returned to the same agent for correction;
 - `report`: do not retry; expose unresolved problems or an incomplete check;
-- `error`: the guard could not establish a trustworthy result.
+- `error`: the guard could not establish a trustworthy result. `unverified` says why, and the
+  run is recorded as `UNVERIFIED`. The profile, rules and notes are compared without git, so
+  an edited rule is still reported, as `report` with `unverified` beside it.
 
 Each issue needs a stable code, severity, concise message, evidence paths, applicable
 feature/invariant identifiers, and one clear expected action. Include complete
@@ -252,11 +271,14 @@ Commands are classified into three deterministic safety tiers:
   `jest`, `tsc`, `eslint`, `ruff`, `cargo test`, `go test`, `swift test`, ...) or a
   package-manager script whose *name* is a verification name (`npm test`, `yarn lint`,
   `pnpm run typecheck`). A verification word elsewhere in a command (`node deploy-test.js`)
-  is not enough. A name that also says it changes something (`lint:fix`, `test-and-deploy`,
+  is not enough. The tool may only have options that are known to read (`CHECKER_OPTIONS`):
+  `pytest -q` is safe, `pytest --basetemp=src` and an option nobody has listed are not. `npx`
+  is safe with `--no-install`, or when the project has the tool in `node_modules/.bin`. A name that also says it changes something (`lint:fix`, `test-and-deploy`,
   `verify:publish`, Gradle `lintFix` or `checkAndRelease`) needs approval, and so does `--fix`,
-  `--fix=true` or `-u` passed to a script. When the project is known, package.json is read
+  `--fix=true`, `-u` or `--basetemp` passed to a script. When the project is known, package.json is read
   too: the script, its `pre` and `post` scripts and the scripts it calls must not contain a
-  command known to write files, delete, deploy, publish or push. Programs are also recognised
+  command known to write files, delete, deploy, publish or push. In a script an option that is
+  merely not listed does not count, one known to write does. Programs are also recognised
   behind `yarn`, `pnpm exec`, `npx`, `sh -c`, `( )`, `{ }`, `if` and wrappers such as
   `cross-env` or `timeout`. Not seen: what a started program or file does
   (`node scripts/x.js`, `bash x.sh`, `node -e "..."`, a Makefile target), tasks of `turbo`, `nx` and
@@ -267,10 +289,13 @@ Commands are classified into three deterministic safety tiers:
   `context-guardian trust` (see `profile-schema.md`, `commands.trusted`);
 - `requires-approval`: Network-accessing (`curl`, `git pull`), database migration (`prisma migrate`), or infrastructure tools (`kubectl apply`, `terraform apply`);
   a recognised checker with an option that rewrites files (`eslint --fix`, `ruff format`,
-  `prettier --write`), downloads code (`npx --yes`) or runs another program
+  `prettier --write`, `eslint -o`), downloads code (`npx tsc`, `npx --yes`) or runs another program
   (`go test -exec`, `gradle --init-script`); and anything the classifier will not interpret:
-  substitution, redirection, backslash escapes, control characters, unclosed quotes;
-- `disallowed`: Destructive operations (`rm -rf /`, `mkfs`), package publishing (`npm publish`, `cargo publish`), remote repository pushes (`git push`, also `git -C . push`), or credential overwrites.
+  command and process substitution (`$(...)`, `<(...)`), redirection, backslash escapes, control
+  characters, unclosed quotes, and variables that change what a tool runs (`PATH=`, `PYTEST_ADDOPTS=`);
+- `disallowed`: Destructive operations (`rm -rf /`, `rm -r -f ~`, `mkfs`), package publishing (`npm publish`, `cargo publish`), remote repository pushes (`git push`, also `git -C . push`), known deployments (`eas update`, `firebase deploy`, `vercel deploy`, `gh release create`; the list is `PUBLISHING_COMMANDS`), also behind `npx`, `yarn`, `sudo` or `sh -c`, or credential overwrites. The word has to be the subcommand: `npm test -- publish` runs a test. A deployment command that is not on the list needs approval like any unknown command.
+
+The tiers are advice for the agent and a condition for `trust`. Context Guardian does not run validation commands and cannot stop one.
 
 Every command is split on `;`, `&&`, `||`, `|`, `|&`, `&`, newlines and carriage returns,
 reading quotes as a POSIX shell does, and the most severe segment decides the tier.
@@ -287,9 +312,11 @@ context-guardian preflight-intent \
   --project <path> --intent "Fix push notification delivery and badge counter"
 ```
 
-The router tokenizes the task intent, matches keywords against feature identifiers, triggers,
-doc summaries, and map symbols, and transitively pulls in dependent features and safety-inspected
-validation plans. Matching is lexical and English-oriented; write intents in English.
+The router compares the words of the task with feature identifiers, triggers, note names and map
+symbols, and transitively pulls in dependent features and safety-inspected validation plans.
+Grammar, words such as "fix" or "app", and words that every feature shares (a common root folder)
+do not count. At most three features are selected, those that fit best; when none does, `note`
+says so. Matching is lexical, without translation: use the language of the feature names.
 
 ## Runtime Event Mapping
 

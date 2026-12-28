@@ -59,8 +59,11 @@ Per application, Context Guardian keeps:
   profile.json               features, triggers, invariants, validation commands
   invariants/, features/     curated notes the profile points to
   generated/                 the code-derived map
-  runs/, findings.json, watcher.json   per-turn state, ignored by git
+  runs/, watcher.json          per-turn state, ignored by git
 ```
+
+Approvals (`trusted-commands.json`) and the findings of the watcher (`findings/`) are kept per
+user in `~/.config/context-guardian`, outside every repository.
 
 ## Lifecycle
 
@@ -68,8 +71,9 @@ Per application, Context Guardian keeps:
    working tree and route the prompt to the features it concerns (`preflight-intent`).
 2. **During the turn**: the agent reads only the named references and invariants.
 3. **End of a turn** (`finish`): compute what this turn changed, refresh the map, and
-   return `allow`, `retry` (an error-level issue, bounded), or `report` (findings for the
-   person, with the instruction to ask before changing anything).
+   return `allow`, `retry` (an error-level issue, bounded), `report` (findings for the
+   person, with the instruction to ask before changing anything), or `error` (git could not tell
+   what changed, so nothing was checked).
 
 Hooks exist for Claude Code (`UserPromptSubmit`, `Stop`) and Gemini CLI (`BeforeAgent`,
 `AfterAgent`). Every hook line is the same on every machine:
@@ -94,14 +98,16 @@ never edits an agent's own settings. `uninstall` removes exactly what was instal
 shell reads it (`;`, `&&`, `||`, `|`, `|&`, `&`, newlines), and the most severe segment
 decides:
 
-- `safe`: a recognised read-only check (`pytest`, `jest`, `tsc`, `npm test`, ...);
+- `safe`: a recognised read-only check (`pytest`, `jest`, `tsc`, `npm test`, ...) with options
+  known to only read;
 - `requires-approval`: anything else, including a checker with an option that writes
   files, downloads code, or runs another program, and anything the classifier refuses to
   interpret (substitution, redirection, backslashes, control characters, open quotes);
-- `disallowed`: publishing, pushing, destructive deletion, credential overwrites, even
-  with options between the tool and the verb (`git -C . push`).
+- `disallowed`: known publishing, pushing and deployment commands, destructive deletion,
+  credential overwrites, even with options between the tool and the verb (`git -C . push`).
 
-Agents may run only `safe` commands without asking.
+Agents may run only `safe` commands without asking. The tier is a verdict, not a barrier:
+Context Guardian neither runs nor stops commands.
 
 **Trust belongs to the person, not the repository.** `commands.trusted` in a profile is a
 request. A person approves a command for a project on their own machine with
@@ -109,10 +115,11 @@ request. A person approves a command for a project on their own machine with
 a repository. Disallowed commands cannot be approved.
 
 **Writes stay inside the project.** Every file Context Guardian writes or deletes is
-resolved first; a path that leaves the project through a symlink or `..` is refused.
+resolved first; a path that leaves the project through a symlink or `..` is refused. Notes and
+rules a profile names must be inside the project too, because agents are told to read them.
 
 **Known limits.** File paths and messages from the repository reach the agent's context
-in reports, so a hostile repository can still try to steer an agent with text. A
+in reports (shortened to one line in the watcher's findings), so a hostile repository can still try to steer an agent with text. A
 package script's body (`npm test`) is defined by the repository. It is read for commands
 known to write, delete, deploy or push, but not the programs it starts; `safe` means
 "conventionally a check", not "proven harmless".
@@ -188,3 +195,20 @@ known to write, delete, deploy or push, but not the programs it starts; `safe` m
   behind `yarn` or `pnpm` that is no script is judged as the program it starts.
 - Run records gained `untracked_hashes`, `context_files` and `impact_carryover`. Records
   without them, profiles and maps of earlier versions stay valid.
+
+### 2026-12-28: Unknown is not clean
+
+- When git does not answer, `finish` returns `error` with the cause instead of `allow`. Hooks tell
+  the user once per session and do not block, because the agent cannot repair it. Comparing the
+  whole folder without git was rejected: build output would be reported as changes.
+- The next prompt after an interrupted turn goes on with that turn's baseline.
+- A change is not attributed to a session. When sessions overlap in a folder, the report says so.
+- Options of recognised checkers are on a list of what is known to read; any other needs approval.
+  A list of bad options could not keep up with the tools. Inside a package script only options
+  known to write count, so an unusual script is not questioned for being unusual.
+- `disallowed` covers known deployment commands, found by their subcommand. `npx <tool>` needs
+  `--no-install` or a local installation.
+- Findings moved from `.app-context/findings.json` to the user's configuration, since a repository
+  could ship that file and have its text read as a finding. An old file is ignored.
+- Profile paths that lead outside the project are invalid.
+- The files are compared with the map once per `finish`; the result is handed on.
