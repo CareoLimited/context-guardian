@@ -42,8 +42,10 @@ context-guardian doctor           # what works, and what to run for the rest
 directory into each one's user-level skills folder. Where links are not allowed
 (Windows without Developer Mode) it copies the directory and leaves a
 `.context-guardian-install.json` marker so later runs can update or remove the copy.
-It never replaces an entry it did not create, and it never edits an agent's own
-settings files.
+It shows its plan first and never edits an agent's own settings files. A link to another
+copy of Context Guardian, or to a folder that no longer exists, is replaced. Anything else
+under that name was not created by `install` and is left alone; `--force` replaces it only
+when it is a link.
 
 | Agent | `--agent` | User-level entry |
 |---|---|---|
@@ -51,11 +53,12 @@ settings files.
 | Gemini CLI | `gemini-cli` | `~/.gemini/skills/context-guardian` |
 | Cursor | `cursor` | `~/.cursor/skills/context-guardian` |
 | GitHub Copilot | `github-copilot` | `~/.copilot/skills/context-guardian` |
-| Codex, Cline, OpenCode, Zed, Warp, Amp and other Agent Skills readers | `agents` | `~/.agents/skills/context-guardian` |
+| Codex, Cline, OpenCode, Zed, Warp, Amp and other Agent Skills readers | `agents` (or the agent's name, such as `codex`) | `~/.agents/skills/context-guardian` |
 
-`context-guardian uninstall` removes exactly these entries; with `--project <path>` it
-also removes the hooks, the `AGENTS.md` block and the `.gitignore` block from one
-application, keeping its `.app-context/` data.
+`context-guardian uninstall` removes exactly these entries. `uninstall --project <path>`
+leaves them alone and removes the hooks, the `AGENTS.md` block, the `.gitignore` block,
+the map, the per-turn records and the watcher's findings of that one application, keeping
+its profile, rules and notes; `--all` does both.
 
 After installation, start a new agent session if the agent does not discover the
 skill. Gemini CLI can refresh discovery with `/skills reload` and verify it with
@@ -80,7 +83,7 @@ applications. Application-specific knowledge still belongs in each application's
 ## Other agents
 
 An agent without skill discovery can be told to read `context-guardian/SKILL.md`
-(`context-guardian doctor` prints the package path) and follows the `AGENTS.md` block
+(`package` in `context-guardian doctor --json` is its folder) and follows the `AGENTS.md` block
 in onboarded applications. The core uses only the Python standard library and
 requires no proprietary agent SDK.
 
@@ -90,7 +93,8 @@ application permissions. Each runtime still enforces its own authorization model
 ## Editing contract
 
 - Keep the core skill independent of a proprietary agent SDK.
-- Preserve concise JSON output for low-context agent consumption.
+- Preserve concise JSON output for low-context agent consumption; readable text is only for
+  terminals and `--text`.
 - Preserve ordinary CLI help and actionable error messages for humans.
 - Run the bundled tests after changing scripts or the profile contract.
 - Update `docs/DESIGN.md` whenever a shared decision is introduced, replaced, or

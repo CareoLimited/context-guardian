@@ -26,13 +26,14 @@ or human review, and a clean result is not proof that behaviour is safe.
 - **Agent-neutral.** One command (`context-guardian`) does the work. Agent integrations
   are thin: hooks where a runtime has them, an `AGENTS.md` block where it does not, and
   plain terminal use with no agent at all.
-- **Report, do not repair.** Warnings are described to the person, who decides. Only
-  error-level issues ask the agent to try again, and retries are capped.
+- **Report, do not repair.** Findings are described to the person, who decides. The agent is
+  sent back only to correct an error it made in the profile itself, and retries are capped.
 - **Generated versus curated.** Code-derived facts (the map) are refreshed mechanically.
   Product rules (invariants, feature notes, intentional platform differences) change only
   on purpose.
 - **Fail open.** A missing or broken Context Guardian never blocks the person from
-  working; it says the check was skipped.
+  working; it says the check was skipped. A completion check that fails asks for one more
+  pass, then lets the turn end.
 - **The repository is untrusted input.** Profiles, settings, and file layouts in a
   repository can be written by anyone with access to it. They never grant permissions
   and never lead writes outside the project.
@@ -47,6 +48,7 @@ context-guardian/            the skill directory, shipped inside the package
     context_guard.py         engine and CLI (map, routing, lifecycle, safety, bootstrap)
     runtime_connector.py     `context-guardian hook`: runtime events -> lifecycle
     installer.py             `install`, `uninstall`, `doctor`
+    terminal_text.py         readable output for a person at a terminal
 ```
 
 The package `context-guardian-cli` installs the `context-guardian` command; the skill
@@ -59,7 +61,7 @@ Per application, Context Guardian keeps:
   profile.json               features, triggers, invariants, validation commands
   invariants/, features/     curated notes the profile points to
   generated/                 the code-derived map, ignored by git
-  runs/, watcher.json          per-turn state, ignored by git
+  runs/, watcher.json        per-turn state, ignored by git
 ```
 
 Approvals (`trusted-commands.json`) and the findings of the watcher (`findings/`) are kept per
@@ -68,12 +70,13 @@ user in `~/.config/context-guardian`, outside every repository.
 ## Lifecycle
 
 1. **Start of a turn** (`begin`, from a hook or by hand): record a baseline of the
-   working tree and route the prompt to the features it concerns (`preflight-intent`).
-2. **During the turn**: the agent reads only the named references and invariants.
+   working tree. Only a profile with `hooks.preflight` also has the prompt routed to the
+   features it concerns.
+2. **During the turn**: the agent reads the shared rules and the note of the feature it changes.
 3. **End of a turn** (`finish`): compute what this turn changed, refresh the map, and
-   return `allow`, `retry` (an error-level issue, bounded), `report` (findings for the
-   person, with the instruction to ask before changing anything), or `error` (git could not tell
-   what changed, so nothing was checked).
+   return `allow`, `retry` (an error this turn made in the profile, bounded), `report`
+   (findings for the person, with the instruction to ask before changing anything), or `error`
+   (git could not tell what changed, so nothing was checked).
 
 Hooks exist for Claude Code (`UserPromptSubmit`, `Stop`) and Gemini CLI (`BeforeAgent`,
 `AfterAgent`). Every hook line is the same on every machine:
@@ -89,7 +92,8 @@ profile the hook writes nothing and prints nothing.
 | Project integration | Each application | `context-guardian bootstrap` writes the profile, map, hooks, and `AGENTS.md` block |
 
 `install` asks before changing anything, never replaces an entry it did not create, and
-never edits an agent's own settings. `uninstall` removes exactly what was installed.
+never edits an agent's own settings. `uninstall` removes exactly what was installed, and
+with `--project` only what belongs to that application.
 `doctor` reports what works and what to run for the rest.
 
 ## Safety model
@@ -106,8 +110,9 @@ decides:
 - `disallowed`: known publishing, pushing and deployment commands, destructive deletion,
   credential overwrites, even with options between the tool and the verb (`git -C . push`).
 
-Agents may run only `safe` commands without asking. The tier is a verdict, not a barrier:
-Context Guardian neither runs nor stops commands.
+Of a profile's validation commands, agents run only `safe` ones without asking. Other
+commands are a matter of the session's own permission rules. The tier is a verdict, not a
+barrier: Context Guardian neither runs nor stops commands.
 
 **Trust belongs to the person, not the repository.** `commands.trusted` in a profile is a
 request. A person approves a command for a project on their own machine with
@@ -119,8 +124,8 @@ resolved first; a path that leaves the project through a symlink or `..` is refu
 rules a profile names must be inside the project too, because agents are told to read them.
 
 **Known limits.** File paths and messages from the repository reach the agent's context
-in reports (shortened to one line in the watcher's findings), so a hostile repository can still try to steer an agent with text. A
-package script's body (`npm test`) is defined by the repository. It is read for commands
+in reports (shortened to one line in the watcher's findings), so a hostile repository can
+still try to steer an agent with text. A package script's body (`npm test`) is defined by the repository. It is read for commands
 known to write, delete, deploy or push, but not the programs it starts; `safe` means
 "conventionally a check", not "proven harmless".
 
@@ -129,7 +134,9 @@ known to write, delete, deploy or push, but not the programs it starts; `safe` m
 - Compiler- or LSP-backed call graphs beyond the current Python AST and lexical analyzers.
 - Framework-aware analyzers (navigation, storage keys, localization, purchases, ads,
   notifications).
+- Behavioral flows, contracts, stored data keys and test links in the map.
 - Incremental map refresh (the refresh re-reads the repository).
+- A lock for two setups at the same time, and rollback of an interrupted setup.
 - Automatic execution of validation commands.
 - A native completion hook for Codex (it follows the `AGENTS.md` block instead).
 - Schema migration tooling for profiles.
@@ -228,3 +235,22 @@ known to write, delete, deploy or push, but not the programs it starts; `safe` m
   when the twin still has what this project had before the change. It accepts only a folder
   next to the project, reads it and never writes there, and is off until a person sets it.
 - Refreshing a map runs the code that builds it.
+
+### 2026-12-28: Setup and output for people
+
+- Every error-level issue is about the profile, which belongs to the person. `finish`
+  answers `retry` only when this task changed the profile; an error that was there before is
+  a `report`. Agents used to be sent back to edit a file they had not touched.
+- `uninstall --project` cleans one application and leaves the agents' skill in place; `--all`
+  asks for both. It also deletes the map and the per-turn records, because the ignore rules
+  that kept them out of commits are removed with it, and the watcher's findings of that
+  application only.
+- Bootstrap writes a `TODO` line instead of generic rules, and `doctor` counts the files
+  without a rule. Generic sentences looked like protection and protected nothing.
+- A terminal gets readable text, everything else JSON. The text is made from the JSON result
+  in its own module, so both say the same.
+- A changed file outside every feature is reported only when it is source code.
+- `bootstrap` and `upgrade` read and merge every file once before they write the first one.
+- The `AGENTS.md` block and the skill point to `global_invariants` instead of one file name,
+  because a profile can list several shared rule files.
+- The references describe what the code does. Goals live in "Not implemented yet" above.

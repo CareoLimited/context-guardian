@@ -62,7 +62,24 @@ context-guardian doctor
 `bootstrap` detects your stack and feature folders, writes `.app-context/`, builds the
 map, and adds the integration files listed below. It ends with how much of your source
 belongs to a feature ("87 of 124 source files"). Review `.app-context/profile.json`, add
-triggers for what is missing, and commit it with the rest.
+triggers for what is missing, and commit the new files; git ignores the map. To see them first, add
+`--dry-run`; to write only what one agent needs, add `--agent claude-code` (or `gemini-cli`,
+`codex`, ...).
+
+**Then write your rules.** `bootstrap` cannot know what must never break in your
+application, so `.app-context/invariants/product.md` and the notes in
+`.app-context/features/` start empty. One or two sentences in each are enough. A good rule
+can be broken by a change and checked by a reader:
+
+```markdown
+# Checkout
+
+- A purchase is charged once, even when the payment screen is opened twice.
+- Prices come from the store, never from a constant in the code.
+```
+
+"Keep the code clean" is not one. `context-guardian doctor` lists the files that are still
+empty.
 
 If the iOS and Android applications are two repositories that share files, set
 `"twin_project": "../android"` in one profile and `"../ios"` in the other: a shared file that
@@ -131,9 +148,30 @@ answer:
 ```
 
 (Shortened.) The changed features and the three nearest affected ones are selected; any
-others are listed by name. Errors send the agent back for another pass, a bounded number of times.
-Warnings are handed to you with the instruction to explain them and ask before changing
-anything.
+others are listed by name. If the task itself broke the profile or added a disallowed command to
+it, the agent is sent back to correct that, at most twice. Everything else is handed to you:
+the agent explains it and asks before changing anything. Changed source code that belongs to
+no feature is such a warning; a README or a settings file is not.
+
+In a terminal the same commands print short text instead:
+
+```text
+$ context-guardian inspect
+Changed files
+  src/checkout/pay.ts
+
+Features
+  checkout: changed
+  profile: not changed, but src/profile/settings.ts uses src/checkout/pay.ts
+
+Read
+  .app-context/features/checkout.md
+  .app-context/features/profile.md
+  .app-context/invariants/product.md
+
+Checks
+  npm run typecheck  [safe]
+```
 
 ## Your application's `.app-context/`
 
@@ -152,11 +190,12 @@ edits the profile or a rule, or deletes any of them. The map is regenerated from
 ## Safety
 
 - **Commands.** Validation commands are classified as `safe`, `requires-approval`, or
-  `disallowed`, segment by segment, the way a shell would run them. Agents may run only
-  `safe` commands unasked. Known publishing and pushing commands are always `disallowed` and
-  cannot be approved. This is a verdict for the agent: Context Guardian does not run or stop
-  commands itself. A test or lint tool is `safe` only with options known to read, and `npx`
-  only with `--no-install` or for a tool the project has installed. A package script
+  `disallowed`, segment by segment, the way a shell would run them. Of the profile's
+  validation commands, agents run only the `safe` ones unasked; for any other command their
+  own permission rules apply. Known publishing and pushing commands are always `disallowed`
+  and cannot be approved. This is a verdict for the agent: Context Guardian does not run or
+  stop commands itself. A test or lint tool is `safe` only with options known to read, and
+  `npx` only with `--no-install` or for a tool the project has installed. A package script
   with a check's name, such as `npm run lint`, is read together with the scripts it calls:
   a name like `lint:fix` or `test-and-deploy`, or a known command in it that writes,
   deletes, deploys or pushes, needs approval. Programs it starts (`node scripts/x.js`, a
@@ -186,16 +225,24 @@ edits the profile or a rule, or deletes any of them. The map is regenerated from
 | `inspect-safety`, `trust` | Command risk tiers; your own approvals |
 | `install` / `uninstall` / `doctor` | Agent setup on this machine; health check |
 
-Run `context-guardian <command> --help` for options. Most commands print compact JSON for
-agents; `install`, `uninstall`, and `doctor` print readable text (`--json` for agents).
+Run `context-guardian --help` for all commands, `context-guardian <command> --help` for the
+options of one and `context-guardian --version` for the version. Without `--project` a
+command is about the application the current folder belongs to. Output is readable text in a
+terminal and compact JSON otherwise; `--text` and `--json` choose. `install`, `uninstall`,
+and `doctor` always print text unless `--json` is given.
 
 ## Uninstall
 
 ```bash
-context-guardian uninstall --project path/to/your-app   # removes hooks and blocks, keeps .app-context/
-context-guardian uninstall                              # removes the agent skill links
-uv tool uninstall context-guardian-cli
+context-guardian uninstall --project path/to/your-app        # one application: hooks, blocks, map, per-turn state
+context-guardian uninstall --project path/to/parent-folder   # the hooks `bootstrap --workspace` added
+context-guardian uninstall                                   # the skill, from every agent on this machine
+uv tool uninstall context-guardian-cli                       # the command
 ```
+
+With `--project` the agents keep the skill for your other applications (`--all` removes it
+too), and the profile, rules and notes in `.app-context/` stay. Every `uninstall` shows
+its plan and asks first; `--dry-run` only shows it.
 
 ## Development
 
@@ -205,9 +252,12 @@ cd context-guardian
 python3 -m unittest discover -s tests
 ```
 
-The design and its decision log are in [docs/DESIGN.md](docs/DESIGN.md). The engine
-uses only the Python standard library; please keep it that way.
+The design and its decision log are in
+[docs/DESIGN.md](https://github.com/CareoLimited/context-guardian/blob/main/docs/DESIGN.md).
+Read it before changing shared architecture, schemas, workflow or safety rules, and add a
+dated entry there in the same change. Run the tests after changing scripts or the profile
+contract. The engine uses only the Python standard library; please keep it that way.
 
 ## License
 
-[MIT](LICENSE) © 2026 [Careo Limited](https://careolimited.com)
+[MIT](https://github.com/CareoLimited/context-guardian/blob/main/LICENSE) © 2026 [Careo Limited](https://careolimited.com)

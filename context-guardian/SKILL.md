@@ -30,11 +30,13 @@ context-guardian bootstrap --project <repository-root>
 ```
 
 This detects stacks and feature directories, writes the profile and skeleton docs,
-adds Claude Code and Gemini CLI hooks plus a Codex `AGENTS.md` block, adds a
-`.gitignore` block for run state, and builds the map. It only proposes validation
+adds Claude Code and Gemini CLI hooks plus an `AGENTS.md` block for other agents, adds a
+`.gitignore` block for the map and run state, and builds the map. It only proposes validation
 commands that exist (for example package.json scripts); review the `notes` it returns.
 `coverage` says how many source files belong to a feature: propose triggers for the files
-it lists as missing.
+it lists as missing. The rule file and the feature notes start empty (a `TODO` line): ask the
+user which rules no change may break and write those, never invent them. `--dry-run` shows
+the files first; `--agent claude-code` (repeatable) writes only what that agent needs.
 
 Hooks run only when the agent is started in the application's own folder. For sessions in
 a parent folder that holds several onboarded applications:
@@ -61,9 +63,9 @@ If the command is missing, tell the user and continue without it.
 
 1. `context-guardian begin --project <path>` and keep the `run_id`. A folder inside the
    application works too; `project` in the answer is the application it found.
-2. Before editing, read `.app-context/invariants/product.md` and the feature note that
-   covers the files you will change; `triggers` in `.app-context/profile.json` maps files
-   to notes.
+2. Before editing, read the files listed under `global_invariants` in
+   `.app-context/profile.json` and the feature note that covers the files you will change
+   (`triggers` in the same file maps files to notes).
 3. While editing: identify the affected feature, shared contracts, platform twins,
    and migrations. Preserve curated invariants; if the request conflicts with one,
    say so instead of weakening it. Editing the profile or a rule, or deleting any curated
@@ -75,16 +77,18 @@ If the command is missing, tell the user and continue without it.
      features, they use the code you changed: open the files in their `used_by` (and their
      note) if you have not considered them, then finish. With hooks this arrives once as a
      short note; it is information, not an error.
-   - `retry`: an error-level issue. Fix it and run `finish` again.
+   - `retry`: this task broke `.app-context/profile.json` or added a disallowed command to
+     it. Correct that change and run `finish` again.
    - `report` with `user_action_required`: describe the findings to the user in plain
-     language and ask before changing anything. Never repair a reported warning unasked,
-     and never present an unresolved result as clean.
+     language and ask before changing anything, the profile included. Never repair a
+     reported issue unasked, and never present an unresolved result as clean.
    - `error`: git could not tell what changed, so nothing was checked. Tell the user that,
      and why, in one sentence.
 5. Run the profile's quick or full validation commands in proportion to the change risk.
-   Only `safe`-tier commands may run without asking (see `inspect-safety --project`, which
-   also reads package.json scripts). Never run
-   `context-guardian trust` yourself: approving a command is the user's decision.
+   Of these commands, run only the `safe` ones without asking (see
+   `inspect-safety --project`, which also reads package.json scripts); for anything else
+   follow the session's own permission rules. Never run `context-guardian trust` yourself:
+   approving a command is the user's decision.
 
 Keep reports short. Do not load unrelated feature maps, generated inventories, or
 historical notes.
@@ -98,17 +102,10 @@ historical notes.
 - `watch --project <path>`: optional background watcher (a long-running process the
   user starts in their own terminal). Findings are delivered once, at the start of
   the next turn. `scan`, `watch-status`, and `findings --peek` inspect it.
-- `uninstall [--project <path>]`: removes what `install` created and, with `--project`,
-  the hooks and managed blocks of one application (its `.app-context/` is kept). Only
-  when the user asks for it.
-
-## 4. Changing Context Guardian itself
-
-- Read the repository's `docs/DESIGN.md` (in the source repository, one level above
-  this skill folder) before changing shared architecture, schemas, workflow, or safety
-  rules, and add a dated decision-log entry there in the same change.
-- Run the test suite in the repository's `tests/` directory after changing scripts or
-  the profile contract.
+- `uninstall --project <path>`: removes the hooks, managed blocks, map and per-turn state of one
+  application, or of a folder set up with `--workspace`; profile, rules and notes stay.
+  `uninstall` without `--project` removes the skill from every agent. Only when the user
+  asks for it.
 
 References, read only when needed:
 

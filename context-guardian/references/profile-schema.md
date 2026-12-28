@@ -52,7 +52,8 @@ application repository root unless explicitly documented otherwise.
 Each feature requires:
 
 - `id`: stable feature identifier;
-- `triggers`: repository-relative glob patterns matched against changed files;
+- `triggers`: repository-relative glob patterns matched against changed files. `*` also
+  matches `/`, and `**/` also stands for no folder: `**/*.ts` covers `App.ts`;
 - `references`: focused Markdown files an agent reads when the feature is selected.
 
 Paths in `references`, `invariants` and `global_invariants` must stay inside the project: a
@@ -97,6 +98,21 @@ Optional feature fields:
 
 Validation commands should name things that exist. Bootstrap only proposes package.json
 scripts that are defined, and `upgrade` reports commands that call missing scripts.
+
+## Hiding files from every scan
+
+The environment variable `CONTEXT_GUARD_PROTECTED_COMPONENT_SUBSTRINGS` keeps files and
+folders out of the map, the change list and every report. It is a JSON list of texts; a path
+is skipped when one of its folder names or its file name contains one of them, in upper or
+lower case:
+
+```bash
+export CONTEXT_GUARD_PROTECTED_COMPONENT_SUBSTRINGS='["private", "customer-data"]'
+```
+
+It belongs to a person's machine, not to the profile, and applies to every application.
+Changes to hidden files are not reported either. `context-guardian doctor` shows the texts in
+use. A value that is not such a list is an error at the start of a task.
 
 ## Design constraints
 
