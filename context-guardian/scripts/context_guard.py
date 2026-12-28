@@ -3948,12 +3948,13 @@ def codex_instruction_block() -> str:
         "For tasks that change application code (skip for text, comment or docs-only edits), "
         "from the repository root:\n\n"
         f"1. `{engine} begin --project .` and keep the returned `run_id`.\n"
-        "2. Before editing, read `.app-context/invariants/product.md` and the feature note that covers the files you will\n"
-        "   change; `triggers` in `.app-context/profile.json` maps files to notes.\n"
+        "2. Before editing, read the files listed under `global_invariants` in `.app-context/profile.json` and the\n"
+        "   feature note that covers the files you will change (`triggers` in the same file maps files to notes).\n"
         f"3. Before the final response: `{engine} finish --project . --run <run_id>`.\n"
         "   - `allow`: no issue. If `untouched_features` is not empty, those features use the code you changed:\n"
         "     check them before you answer.\n"
-        "   - `retry`: an error-level issue; fix it and run `finish` again.\n"
+        "   - `retry`: your change to `.app-context/profile.json` broke it or added a disallowed command; correct that\n"
+        "     change and run `finish` again.\n"
         "   - `report` with `user_action_required`: tell the user the findings and ask before changing anything.\n"
         "   - `error`: nothing could be checked; tell the user why.\n\n"
         "If the command is missing, tell the user and continue without it.\n"
@@ -5582,7 +5583,7 @@ def evaluate_issues(
                 "severity": "error",
                 "message": f"Application profile is present but invalid: {profile_error}",
                 "paths": [str(PROFILE_RELATIVE_PATH)],
-                "action": "Fix .app-context/profile.json against references/profile-schema.md.",
+                "action": "Correct .app-context/profile.json if this task broke it; otherwise tell the user.",
             }
         )
         coverage_gaps.append({"code": "invalid-profile", "reason": profile_error})
@@ -5620,7 +5621,7 @@ def evaluate_issues(
                         "severity": "error",
                         "message": f"Disallowed command in validation plan: {plan_item['command']} ({reasons_str})",
                         "paths": [],
-                        "action": "Remove destructive, publishing, or dangerous operations from profile validation.",
+                        "action": "Take this command out of the profile if this task added it; otherwise tell the user.",
                     }
                 )
                 coverage_gaps.append(
@@ -5771,13 +5772,15 @@ def finish_run(
         )
 
     # A warning is something a person should hear about, not something an agent
-    # should be forced to fix on its own. Only an error -- a validation command
-    # that must not run at all -- is worth blocking a turn over. Everything else
+    # should be forced to fix on its own. Only an error is worth sending the agent
+    # back for, and errors are always about the profile, which belongs to the
+    # person: the agent repairs it only when this task changed it. Everything else
     # is reported, and the agent is told to put it to the user first. Blocking on
     # warnings is what turned a stale map into a locked conversation.
     errors = [issue for issue in issues if issue.get("severity") == "error"]
     warnings = [issue for issue in issues if issue.get("severity") != "error"]
     current_retries = record.get("retry_count", 0)
+    edited_profile = any(item["kind"] == "profile" for item in context_changes)
 
     if not issues and unverified:
         # "Nothing changed" and "cannot tell what changed" are different answers.
@@ -5793,7 +5796,7 @@ def finish_run(
                 f"No issue found. Features you did not edit use the changed code: {', '.join(untouched)}"
                 f"{_more(len(untouched) + len(also_affected), len(untouched))}."
             )
-    elif errors and current_retries < max_retries:
+    elif errors and edited_profile and current_retries < max_retries:
         decision = "retry"
         record["retry_count"] = current_retries + 1
         record["status"] = "ACTIVE"
@@ -5804,7 +5807,11 @@ def finish_run(
     elif errors:
         decision = "report"
         record["status"] = "UNRESOLVED"
-        summary = f"Error-level issues remain unresolved after {current_retries} retries."
+        summary = (
+            f"Error-level issues remain unresolved after {current_retries} retries." if current_retries
+            else f"{len(errors)} error-level issue(s) in the profile, which this task did not change."
+            if not edited_profile else f"{len(errors)} error-level issue(s) found."
+        )
     else:
         decision = "report"
         record["status"] = "REPORTED"
@@ -5837,11 +5844,11 @@ def finish_run(
         # The agent is told, in the payload, what it is allowed to do with this.
         # A guardian that silently repairs things is a guardian the person cannot
         # audit, so a warning always routes through the user.
-        "user_action_required": bool(warnings) and not errors,
+        "user_action_required": decision == "report",
         "agent_instruction": (
             "Describe these findings to the user in plain language and ask whether "
             "to fix them. Do not change anything on your own."
-            if warnings and not errors
+            if decision == "report"
             else "Tell the user in one sentence that this task was not checked, and why."
             if decision == "error"
             else "Check the features in untouched_features against this change before you answer."

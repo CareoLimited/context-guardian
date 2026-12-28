@@ -257,7 +257,10 @@ def _retry_result(run_id: str, finish_res: dict[str, Any], decision: str) -> dic
     read = finish_res.get("read", [])
     if read:
         pieces.append("Read before fixing: " + ", ".join(read[:10]))
-    pieces.append("Fix the error-level issues, then finish your response again.")
+    pieces.append(
+        "These errors come from your change to .app-context/profile.json. Correct that change, "
+        "then finish your response again."
+    )
     return {
         "decision": decision,
         "reason": "\n".join(piece for piece in pieces if piece),

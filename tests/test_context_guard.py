@@ -1017,7 +1017,15 @@ class LifecycleTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(project), "add", "."], check=True)
             subprocess.run(["git", "-C", str(project), "commit", "-q", "-m", "init"], check=True)
 
+            # The profile was like this before the task: only the person decides.
+            untouched = context_guard.finish_run(project, context_guard.begin_run(project)["run_id"])
+            self.assertEqual((untouched["decision"], untouched["retry_count"]), ("report", 0))
+            self.assertTrue(untouched["user_action_required"])
+            self.assertIn("ask whether", untouched["agent_instruction"])
+            (profile_dir / "profile.json").write_text(json.dumps(valid_profile()), encoding="utf-8")
+
             run_id = context_guard.begin_run(project)["run_id"]
+            (profile_dir / "profile.json").write_text(json.dumps(profile), encoding="utf-8")
             (project / "src" / "services").mkdir(parents=True)
             (project / "src" / "services" / "notifications").mkdir(parents=True)
             (project / "src" / "services" / "notifications" / "a.ts").write_text(
@@ -2062,7 +2070,8 @@ class PortableBootstrapTests(unittest.TestCase):
             agents = (project / "AGENTS.md").read_text(encoding="utf-8")
             self.assertIn("`context-guardian finish --project . --run <run_id>`", agents)
             self.assertIn("`context-guardian begin --project .`", agents)
-            self.assertIn(".app-context/invariants/product.md", agents)
+            # Every shared rule file, not only the one bootstrap writes.
+            self.assertIn("`global_invariants` in `.app-context/profile.json`", agents)
             self.assertIn("continue without it", agents)
             for dropped in ("preflight-intent", "uv tool install"):
                 self.assertNotIn(dropped, agents)
@@ -2834,8 +2843,8 @@ class RemovedCodeTests(unittest.TestCase):
             project = _shop(directory)
             profile = _shop_profile()
             profile["commands"] = {"quick": ["git push"]}
-            _write(project, {".app-context/profile.json": json.dumps(profile)})
             run_id = context_guard.begin_run(project)["run_id"]
+            _write(project, {".app-context/profile.json": json.dumps(profile)})
             (project / "src/checkout/pay.ts").unlink()
             self.assertEqual(context_guard.finish_run(project, run_id)["decision"], "retry")
             _write(project, {".app-context/profile.json": json.dumps(_shop_profile())})
